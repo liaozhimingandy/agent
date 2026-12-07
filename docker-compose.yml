@@ -1,0 +1,45 @@
+# =============================================================================
+# Aegra 私有部署：只跑 api 容器；PostgreSQL / Redis 由外部提供。
+# 宿主机不需要安装 Aegra / LangGraph CLI，也不需要任何许可证 key。
+#
+# 用法：
+#   cd 仓库根目录（D:/Git/agent）
+#   cp .env.example .env
+#   # 填 DATABASE_URL /（可选）REDIS_URL / LLM_API_KEY
+#   docker compose up -d --build
+#   curl http://127.0.0.1:8123/health
+# =============================================================================
+
+services:
+  aegra-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${AEGRA_IMAGE:-aegra:latest}
+    restart: unless-stopped
+    container_name: prod-oa-agent-api-01
+    ports:
+      - "${AEGRA_PORT:-8123}:2026"
+    # 音乐生成产物落在 /app/data/outputs，挂卷避免容器重建后丢失。
+    volumes:
+      - ${MUSIC_DATA_DIR:-./data}:/app/data
+    environment:
+      AEGRA_CONFIG: aegra.json
+    # .env 同时用于 compose 变量替换和容器环境注入；
+    # required: false 让尚未复制 .env 时也能 `docker compose config`。
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      # 用 /live（不依赖 DB/checkpointer）做存活探测；容器内 Aegra 监听 2026。
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2026/live', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

@@ -1,0 +1,29 @@
+# 构建上下文只需要 pyproject.toml / uv.lock / README.md / 图代码与配置。
+# 其余目录排除，避免把密钥、虚拟环境和缓存打进上下文或镜像。
+
+.git
+.gitignore
+.venv
+venv
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+.env
+.env.*
+!.env.example
+
+.workbuddy/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+Dockerfile
+docker-compose.yml
+README.md.bak

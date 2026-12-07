@@ -1,0 +1,202 @@
+"""公共 LLM 同步调用：懒加载 ChatOpenAI + system/user 消息 + 失败重试。
+
+两个图包原先各写了一套「构造客户端 -> 双消息 -> 重试 -> JSON 解析」的代码，
+这里统一为 LLMInvoker。HTTP client、CA 证书策略、temperature 由各图包注入，
+common 不持有任何图特有配置。
+
+健壮性要点：
+    - temperature 真正生效（per-call bind，不修改共享实例）；
+    - 只对瞬态错误重试（429 / 5xx / 连接超时），指数退避 + 抖动；
+    - 读超时有限（默认 300s），避免工作线程永久挂起；
+    - JSON 兜底解析用 raw_decode，失败统一带 stage 上下文；
+    - AIMessage.content 为多模态列表时提取文本，而非 str() 出 Python repr。
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import threading
+import time
+from typing import Any
+
+import httpx2
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from .logger import logger
+
+_CODE_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_DECODER = json.JSONDecoder()
+
+
+def make_http_client(
+    *, verify: bool | str = True, read_timeout: float = 300.0
+) -> httpx2.Client:
+    """构造同步 HTTP 客户端；默认校验证书，connect/write/pool 有界。"""
+    return httpx2.Client(
+        verify=verify,
+        timeout=httpx2.Timeout(
+            connect=30.0,
+            read=read_timeout,
+            write=60.0,
+            pool=30.0,
+        ),
+    )
+
+
+def _extract_text(content: Any) -> str:
+    """从 AIMessage.content 提取纯文本，兼容 str 与多模态 list 两种形态。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # 形如 [{"type": "text", "text": "..."}, ...]
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+    return str(content)
+
+
+def parse_json_object(content: str, *, stage: str = "") -> dict[str, Any]:
+    """解析模型输出为 JSON 对象，兼容 ```json 包裹与前置说明文字。
+
+    先用 raw_decode 从首个 '{' 起解析完整对象（能正确处理嵌套与字符串里的括号），
+    再逐步尝试后续的 '{'；所有失败统一抛带 stage 的 ValueError。
+    """
+    text = _CODE_FENCE.sub("", (content or "").strip()).strip()
+
+    def fail() -> ValueError:
+        return ValueError(f"模型返回内容不是合法 JSON（{stage}）：{text[:300]}")
+
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError:
+        result = None
+        for idx, ch in enumerate(text):
+            if ch != "{":
+                continue
+            try:
+                candidate, _ = _DECODER.raw_decode(text[idx:])
+            except json.JSONDecodeError:
+                continue
+            result = candidate
+            break
+        if result is None:
+            raise fail()
+
+    if not isinstance(result, dict):
+        raise ValueError(f"模型返回 JSON 不是对象（{stage}）：{type(result).__name__}")
+    return result
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """判断是否值得重试：429 / 5xx / 连接 / 超时；4xx 参数/鉴权错误不重试。"""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or 500 <= status < 600
+    name = type(exc).__name__.lower()
+    transient_hints = ("timeout", "connection", "ratelimit", "rate_limit", "unavailable")
+    if any(hint in name for hint in transient_hints):
+        return True
+    # OpenAI SDK 的 APIConnectionError/APITimeoutError 等通常带上述名字；
+    # 其余未知异常保守地不重试，避免把认证/参数错误放大成多次请求。
+    return False
+
+
+class LLMInvoker:
+    """同步 LLM 调用器：构造轻量，首次 invoke 时才建模型客户端。"""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        retries: int = 2,
+        http_client: httpx2.Client | None = None,
+        temperature: float = 0.7,
+        read_timeout: float = 300.0,
+        hint: str = "请在 .env 或环境变量中设置后重试",
+    ) -> None:
+        self.base_url = base_url
+        self.api_key = api_key
+        self.model = model
+        self.retries = max(0, int(retries))
+        self.http_client = (
+            http_client
+            if http_client is not None
+            else make_http_client(read_timeout=read_timeout)
+        )
+        self.default_temperature = temperature
+        self.hint = hint
+        self._llms: dict[float, Any] = {}
+        self._llm_lock = threading.Lock()
+
+    def get_llm(self, temperature: float | None = None):
+        """按 temperature 懒加载并缓存 ChatOpenAI（每个温度一个实例）。
+
+        不在共享实例上改 temperature，避免并发节点互相污染配置。
+        """
+        temp = self.default_temperature if temperature is None else float(temperature)
+        with self._llm_lock:
+            llm = self._llms.get(temp)
+            if llm is None:
+                llm = self._make_llm(temp)
+                self._llms[temp] = llm
+            return llm
+
+    def _make_llm(self, temperature: float):
+        if not self.api_key:
+            raise RuntimeError(f"LLM_API_KEY 未配置：{self.hint}")
+        from langchain_openai import ChatOpenAI
+
+        return ChatOpenAI(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            model=self.model,
+            http_client=self.http_client,
+            temperature=temperature,
+        )
+
+    def invoke(self, system: str, user: str, temperature: float | None = None) -> str:
+        """统一调用入口：system + user 双消息，瞬态失败自动重试（指数退避）。"""
+        if not user:
+            raise ValueError("user 提示词为空，无法调用 LLM")
+        messages = []
+        if system:
+            messages.append(SystemMessage(content=system))
+        messages.append(HumanMessage(content=user))
+
+        llm = self.get_llm(temperature)
+
+        last_exc: Exception | None = None
+        for attempt in range(self.retries + 1):
+            try:
+                content = _extract_text(llm.invoke(messages).content)
+                if not content.strip():
+                    raise ValueError("模型返回空内容")
+                return content
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= self.retries or not _is_transient(exc):
+                    raise
+                delay = min(2 ** attempt, 8) + random.uniform(0, 0.3)
+                logger.info(
+                    f"[llm] 瞬态错误，{delay:.1f}s 后重试 {attempt + 1}/{self.retries}：{exc}"
+                )
+                time.sleep(delay)
+        raise last_exc  # type: ignore[misc]
+
+    def invoke_json(
+        self, system: str, user: str, *, stage: str = "", temperature: float | None = None
+    ) -> dict[str, Any]:
+        """调用 LLM 并解析为 JSON 对象；报错信息带阶段名，便于定位。"""
+        return parse_json_object(
+            self.invoke(system, user, temperature=temperature), stage=stage
+        )

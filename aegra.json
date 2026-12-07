@@ -1,0 +1,7 @@
+{
+  "dependencies": ["./agent"],
+  "graphs": {
+    "article": "./article_graph.py:server_graph",
+    "music": "./music_graph.py:server_graph"
+  }
+}

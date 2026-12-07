@@ -1,0 +1,31 @@
+# ---- 密钥与本地环境（绝不能提交）----
+.env
+.env.*
+!.env.example
+
+# ---- 虚拟环境与缓存 ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- 运行时产物 ----
+data/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.part
+
+# ---- 工具本地数据（工作记忆等，不随仓库分发）----
+.workbuddy/
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

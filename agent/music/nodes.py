@@ -1,0 +1,240 @@
+"""音乐生成工作流节点：五阶段创作 + 可选人工确认断点。
+
+节点只做状态更新（输入 MusicState -> 输出增量），不读 HTTP Request，不写
+业务数据库；阶段产物由 LangGraph checkpointer 持久化。节点与边的注册见
+builder.py / edges.py。
+
+    planning          阶段1：解析需求与歌曲策划
+    lyrics            阶段2：原创歌词
+    polish            阶段3：歌词润色 + 旋律演唱设计
+    human_review      可选 HITL：生成音频前确认歌词（need_review=True 才暂停）
+    music_prompt      阶段4：ACE-Step 制作方案
+    music_generation  阶段5：调用音乐接口并下载音频
+
+提示词沿用原后端 prompts/ 模板，经 Jinja2 渲染；LLM 调用统一走 config.invoke_json。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from langgraph.types import interrupt
+
+from . import prompts
+from .config import invoke_json
+from .logger import logger
+from .provider import _safe_song_id, get_provider
+from .settings import get_graph_settings
+from .state import REVIEW_PASS, REVIEW_REJECT, MusicState
+
+SECTION_LABELS: dict[str, str] = {
+    "intro": "前奏",
+    "verse_1": "主歌 1",
+    "verse_2": "主歌 2",
+    "pre_chorus_1": "预副歌 1",
+    "pre_chorus_2": "预副歌 2",
+    "chorus_1": "副歌 1",
+    "chorus_2": "副歌 2",
+    "bridge": "桥段",
+    "final_chorus": "最终副歌",
+    "outro": "尾奏",
+}
+
+
+def flatten_lyrics(value: Any) -> str:
+    """把分段歌词 dict 拍平成可展示文本；已是字符串则原样返回。"""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return ""
+    return "\n\n".join(
+        f"[{SECTION_LABELS.get(key, key)}]\n{text}"
+        for key, text in value.items()
+        if isinstance(text, str) and text.strip()
+    )
+
+
+def _original_request(planning: dict[str, Any]) -> str:
+    try:
+        return str(planning["input_summary"]["original_request"])
+    except (KeyError, TypeError) as exc:
+        raise ValueError("第一阶段缺少 input_summary.original_request") from exc
+
+
+def _parse_review_answer(answer: object) -> str:
+    """解析审核答复；非法值一律 reject（fail-closed）。"""
+    if isinstance(answer, dict):
+        decision = str(answer.get("decision", "")).strip().lower()
+    else:
+        decision = str(answer or "").strip().lower()
+    if decision not in (REVIEW_PASS, REVIEW_REJECT):
+        return REVIEW_REJECT
+    return decision
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+# --------------------------------------------------------------------------- #
+# 节点函数
+# --------------------------------------------------------------------------- #
+
+def planning(state: MusicState) -> MusicState:
+    """阶段1：音乐创作需求解析与歌曲策划。"""
+    user_input = (state.get("user_input") or "").strip()
+    if not user_input:
+        raise ValueError("用户创作需求不能为空")
+    system, user = prompts.get_stage_prompt("planning", original_request=user_input)
+    result = invoke_json(
+        system, user, stage="planning", temperature=0.7, original_request=user_input
+    )
+    if result.get("stage") != "PLANNING":
+        raise ValueError("模型返回的阶段标识不正确（期望 PLANNING）")
+    if not result.get("creation_spec"):
+        raise ValueError("模型没有返回歌曲策划内容")
+    logger.info("[planning] 歌曲策划完成")
+    return {"planning": result}
+
+
+def lyrics(state: MusicState) -> MusicState:
+    """阶段2：根据策划创作完整原创歌词。"""
+    plan = state.get("planning") or {}
+    if not plan.get("creation_spec"):
+        raise ValueError("第一阶段缺少歌曲策划内容")
+    original = _original_request(plan)
+    system, user = prompts.get_stage_prompt(
+        "lyrics", original_request=original, creation_spec=plan["creation_spec"]
+    )
+    result = invoke_json(
+        system, user, stage="lyrics", temperature=0.8,
+        original_request=original, title=state.get("title") or "无名之歌",
+    )
+    if result.get("stage") != "LYRICS":
+        raise ValueError("模型返回的阶段标识不正确（期望 LYRICS）")
+    song = result.get("song")
+    if not isinstance(song, dict) or not song.get("lyrics"):
+        raise ValueError("模型返回的歌词为空")
+    logger.info("[lyrics] 歌词创作完成")
+    return {"lyrics": result}
+
+
+def polish(state: MusicState) -> MusicState:
+    """阶段3：歌词润色与旋律演唱设计。"""
+    plan = state.get("planning") or {}
+    stage2 = state.get("lyrics") or {}
+    if not plan.get("creation_spec"):
+        raise ValueError("第一阶段缺少歌曲策划内容")
+    if not isinstance(stage2.get("song"), dict):
+        raise ValueError("第二阶段缺少歌曲内容")
+    song = stage2["song"]
+    if not song.get("lyrics"):
+        raise ValueError("待润色的歌词为空")
+    original = _original_request(plan)
+    system, user = prompts.get_stage_prompt(
+        "polish",
+        original_request=original,
+        creation_spec=_dumps(plan["creation_spec"]),
+        song=_dumps(song),
+    )
+    result = invoke_json(
+        system, user, stage="polish", temperature=0.7,
+        original_request=original, title=song.get("title") or "无名之歌",
+    )
+    if result.get("stage") != "LYRICS":
+        raise ValueError("模型返回的阶段标识不正确（期望 LYRICS）")
+    polished = result.get("song")
+    if not isinstance(polished, dict) or not polished.get("lyrics"):
+        raise ValueError("润色后的歌词为空")
+    if not polished.get("title"):
+        raise ValueError("润色后的歌曲标题为空")
+    logger.info("[polish] 歌词润色与旋律设计完成")
+    return {"polished": result}
+
+
+def human_review(state: MusicState) -> MusicState:
+    """可选 HITL：生成音频前让人工确认歌词，避免浪费生成额度。
+
+    need_review=False 时直接通过（与原后端全自动行为一致）。
+    True 时用 interrupt 暂停，调用方用 Command(resume={"decision": "pass|reject"})
+    恢复；reject 直接结束工作流。
+    """
+    if not state.get("need_review", False):
+        return {"review_decision": REVIEW_PASS, "review_suggest": ""}
+    song = (state.get("polished") or {}).get("song") or {}
+    content = (
+        f"歌曲：{song.get('title') or state.get('title') or '无名之歌'}\n\n"
+        f"{flatten_lyrics(song.get('lyrics'))}"
+    )
+    logger.info("=" * 50)
+    logger.info("【歌词待确认】\n" + content)
+    logger.info("=" * 50)
+    answer = interrupt({
+        "stage": "review",
+        "title": "歌词确认",
+        "content": content,
+        "options": ["pass", "reject"],
+    })
+    decision = _parse_review_answer(answer)
+    suggest = str(answer.get("suggest", "") or "").strip() if isinstance(answer, dict) else ""
+    logger.info(f"[human_review] 审核结果：{decision}")
+    return {"review_decision": decision, "review_suggest": suggest}
+
+
+def music_prompt(state: MusicState) -> MusicState:
+    """阶段4：生成 ACE-Step 制作方案（英文 style / 时长 / 目标模型）。"""
+    settings = get_graph_settings()
+    plan = state.get("planning") or {}
+    polished = state.get("polished") or {}
+    spec = plan.get("creation_spec") or {}
+    song = polished.get("song") or {}
+    if not song.get("lyrics"):
+        raise ValueError("最终歌词为空，无法生成音乐方案")
+
+    model_name = settings.MUSIC_MODEL
+    system, user = prompts.get_stage_prompt(
+        "music_prompt",
+        target_model=model_name,
+        original_request=_original_request(plan),
+        music_spec=_dumps(spec.get("music", {})),
+        lyrics_direction=_dumps(spec.get("lyrics_direction", {})),
+        title=song["title"],
+        final_lyrics=_dumps(song["lyrics"]),
+        vocal_melody_design=_dumps(song.get("vocal_melody_design", {})),
+    )
+    result = invoke_json(
+        system, user, stage="music_prompt", temperature=0.7,
+        target_model=model_name, title=song["title"],
+        original_request=_original_request(plan),
+    )
+    if result.get("target_model") != model_name:
+        raise ValueError("目标模型不匹配")
+    if (result.get("song") or {}).get("title") != song["title"]:
+        raise ValueError("模型意外修改了歌曲标题")
+    logger.info("[music_prompt] 音乐制作方案完成")
+    return {"music_plan": result}
+
+
+def music_generation(state: MusicState) -> MusicState:
+    """阶段5：按制作方案调用音乐接口并下载音频。"""
+    plan = state.get("music_plan") or {}
+    title = plan["song"]["title"]
+    style = plan["music_prompts"]["style"]
+    duration = int(plan["ace_music_settings"]["duration_seconds"])
+    lyrics = "[Instrumental]" if state.get("instrumental") else flatten_lyrics(plan["song"]["lyrics"])
+    work_dir = (
+        get_graph_settings().output_dir / _safe_song_id(state.get("song_id")) / "music"
+    )
+    logger.info(f"[music_generation] 生成歌曲《{title}》（{duration} 秒）")
+    result = get_provider().generate(
+        prompt=style, lyrics=lyrics, duration=duration, work_dir=work_dir
+    )
+    return {
+        "music_result": {
+            **result,
+            "title": title,
+            "prompt": style,
+            "duration": duration,
+        }
+    }

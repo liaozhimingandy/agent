@@ -1,0 +1,26 @@
+[project]
+name = "agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+# 只声明「代码直接 import 的包」，版本下限与 uv.lock 中实际版本一致。
+# 已被上游传递安装、且我们不直接 import 的包（psycopg、httpx、tenacity、
+# python-dotenv 等）不再重复声明；反之直接 import 的传递依赖显式列出，
+# 避免上游改依赖树后运行时报 ImportError。
+dependencies = [
+    "aegra-api>=0.13.3",
+    "aegra-cli>=0.13.3",
+    "httpx2>=2.18.0",
+    "jinja2>=3.1.6",
+    "langchain-core>=1.9.2",
+    "langchain-openai>=1.8.7",
+    "langgraph>=1.2.25",
+    "langgraph-checkpoint-postgres>=3.2.1",
+    "langgraph-checkpoint-sqlite>=3.1.3",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "psycopg-pool>=3.3.3",
+    "structlog>=26.1.0",
+    "uvicorn>=0.55.0",
+]
