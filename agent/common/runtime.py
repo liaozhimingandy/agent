@@ -21,6 +21,8 @@ from typing import Any, Callable
 
 from langgraph.types import Command
 
+from .tracing import trace_run
+
 # resume 输入的实际类型；用 Any 兼容跨版本 Command 实现
 StepInput = dict | Any | None
 
@@ -67,7 +69,22 @@ class GraphRuntime:
     def run_graph_step(self, step_input: dict | object | None, thread_id: str) -> dict:
         """分段执行入口：同一 thread_id 串行化，避免并发污染 checkpoint。"""
         with self._thread_lock(thread_id):
-            return self._run_step(step_input, thread_id)
+            # 显式 trace 边界：脚本/worker 路径能精确知道一段执行何时结束。
+            # Aegra 直接调图不走这里，那条路径由节点包装器 + 空闲收尾负责。
+            with trace_run("graph.step", thread_id=thread_id) as run_span:
+                result = self._run_step(step_input, thread_id)
+                if run_span is not None:
+                    run_span.set_attributes(
+                        {
+                            "run.status": result.get("status", ""),
+                            "run.last_node": result.get("last_node", ""),
+                        }
+                    )
+                    if result.get("status") == "error":
+                        run_span.record_exception(
+                            result.get("error_msg") or "workflow failed"
+                        )
+                return result
 
     def _run_step(self, step_input: dict | object | None, thread_id: str) -> dict:
         """驱动工作流执行「一段」：直到 HITL 断点或跑完。

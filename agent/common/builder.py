@@ -14,6 +14,8 @@ from typing import Any, Callable, Iterable
 
 from langgraph.graph import StateGraph
 
+from .tracing import instrument_node
+
 
 class GraphBuilder:
     """装配并编译 StateGraph；节点/边由各图包注入。"""
@@ -41,7 +43,10 @@ class GraphBuilder:
         """
         builder = StateGraph(self._state_schema)
         for name, fn in self._nodes:
-            builder.add_node(name, fn)
+            # 统一的追踪注入点：节点无需感知 trace，包装器从 config 取
+            # thread_id / user / 优先级，并在异常/中断时定终态。
+            # 未启用追踪时 instrument_node 原样返回，零开销。
+            builder.add_node(name, instrument_node(name, fn))
         self._wire_edges(builder)
         return builder
 

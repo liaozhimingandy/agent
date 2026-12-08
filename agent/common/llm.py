@@ -25,6 +25,8 @@ import httpx2
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from .logger import logger
+from .tracing import KIND_LLM, get_core, span
+from .tracing.sanitize import io_payload
 
 _CODE_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _DECODER = json.JSONDecoder()
@@ -109,6 +111,29 @@ def _is_transient(exc: BaseException) -> bool:
     return False
 
 
+def _usage_attrs(response: Any) -> dict[str, Any]:
+    """从 AIMessage 提取 token 用量与结束原因（不同 SDK 版本字段位置不同）。"""
+    attrs: dict[str, Any] = {}
+    usage = getattr(response, "usage_metadata", None) or {}
+    if isinstance(usage, dict):
+        for source, target in (
+            ("input_tokens", "llm.tokens.input"),
+            ("output_tokens", "llm.tokens.output"),
+            ("total_tokens", "llm.tokens.total"),
+        ):
+            if usage.get(source) is not None:
+                attrs[target] = usage[source]
+    meta = getattr(response, "response_metadata", None) or {}
+    if isinstance(meta, dict):
+        finish = meta.get("finish_reason")
+        if finish:
+            attrs["llm.finish_reason"] = str(finish)
+        model = meta.get("model_name")
+        if model:
+            attrs["llm.response.model"] = str(model)
+    return attrs
+
+
 class LLMInvoker:
     """同步 LLM 调用器：构造轻量，首次 invoke 时才建模型客户端。"""
 
@@ -170,7 +195,11 @@ class LLMInvoker:
         )
 
     def invoke(self, system: str, user: str, temperature: float | None = None) -> str:
-        """统一调用入口：system + user 双消息，瞬态失败自动重试（指数退避）。"""
+        """统一调用入口：system + user 双消息，瞬态失败自动重试（指数退避）。
+
+        整个重试过程包在**一个** ``llm.invoke`` span 里：重试是同一逻辑调用的
+        内部细节，摊成多个 span 只会让 trace 变噪；重试次数用属性 + event 记录。
+        """
         if not user:
             raise ValueError("user 提示词为空，无法调用 LLM")
         messages = []
@@ -179,24 +208,47 @@ class LLMInvoker:
         messages.append(HumanMessage(content=user))
 
         llm = self.get_llm(temperature)
+        settings = get_core().settings
+        capture = settings.TRACE_CAPTURE_IO
+        max_text = settings.TRACE_MAX_TEXT
 
-        last_exc: Exception | None = None
-        for attempt in range(self.retries + 1):
-            try:
-                content = _extract_text(llm.invoke(messages).content)
-                if not content.strip():
-                    raise ValueError("模型返回空内容")
-                return content
-            except Exception as exc:
-                last_exc = exc
-                if attempt >= self.retries or not _is_transient(exc):
-                    raise
-                delay = min(2 ** attempt, 8) + random.uniform(0, 0.3)
-                logger.info(
-                    f"[llm] 瞬态错误，{delay:.1f}s 后重试 {attempt + 1}/{self.retries}：{exc}"
-                )
-                time.sleep(delay)
-        raise last_exc  # type: ignore[misc]
+        with span(
+            "llm.invoke",
+            kind=KIND_LLM,
+            **{
+                "llm.model": self.model,
+                "llm.temperature": self.default_temperature if temperature is None else float(temperature),
+                "llm.prompt.system": io_payload(system, capture=capture, max_text=max_text),
+                "llm.prompt.user": io_payload(user, capture=capture, max_text=max_text),
+            },
+        ) as trace_span:
+            last_exc: Exception | None = None
+            for attempt in range(self.retries + 1):
+                try:
+                    response = llm.invoke(messages)
+                    content = _extract_text(response.content)
+                    if not content.strip():
+                        raise ValueError("模型返回空内容")
+                    trace_span.set_attribute("llm.attempts", attempt + 1)
+                    trace_span.set_attributes(_usage_attrs(response))
+                    trace_span.set_attribute(
+                        "llm.response",
+                        io_payload(content, capture=capture, max_text=max_text),
+                    )
+                    return content
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt >= self.retries or not _is_transient(exc):
+                        raise
+                    delay = min(2 ** attempt, 8) + random.uniform(0, 0.3)
+                    trace_span.add_event(
+                        "retry", attempt=attempt + 1, error=type(exc).__name__
+                    )
+                    logger.info(
+                        f"[llm] 瞬态错误，{delay:.1f}s 后重试 {attempt + 1}/{self.retries}：{exc}"
+                    )
+                    time.sleep(delay)
+            raise last_exc  # type: ignore[misc]
 
     def invoke_json(
         self, system: str, user: str, *, stage: str = "", temperature: float | None = None

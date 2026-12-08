@@ -23,6 +23,8 @@ from typing import Any, Optional
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
+from common.tracing import KIND_HTTP, span
+
 from . import prompts
 from .config import invoke_json
 from .logger import logger
@@ -252,9 +254,26 @@ def music_generation(
     lyrics = "[Instrumental]" if state.get("instrumental") else flatten_lyrics(plan["song"]["lyrics"])
     output_key, work_dir = _resolve_work_dir(state, config)
     logger.info(f"[music_generation] 生成歌曲《{title}》（{duration} 秒）-> {work_dir}")
-    result = get_provider().generate(
-        prompt=style, lyrics=lyrics, duration=duration, work_dir=work_dir
-    )
+    # 外部接口是整条链路最慢、最容易失败的一步，单独一个 span 便于在 trace 里
+    # 一眼看出"是模型慢还是音乐生成慢"。未启用追踪时是零开销的空实现。
+    with span(
+        "ace_step.generate",
+        kind=KIND_HTTP,
+        **{
+            "music.model": get_graph_settings().MUSIC_MODEL,
+            "music.duration": duration,
+            "music.work_dir": str(work_dir),
+        },
+    ) as trace_span:
+        result = get_provider().generate(
+            prompt=style, lyrics=lyrics, duration=duration, work_dir=work_dir
+        )
+        trace_span.set_attributes(
+            {
+                "music.task_id": result.get("task_id", ""),
+                "music.status": result.get("status", ""),
+            }
+        )
     return {
         "music_result": {
             **result,

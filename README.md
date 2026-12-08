@@ -12,6 +12,10 @@
 **怎么调接口**：见 [`docs/api.md`](docs/api.md)（线上地址、assistant_id、输入输出字段、
 人工审核断点的 resume 写法、流式事件格式、错误码）。
 
+**链路追踪**：见 [`docs/tracing.md`](docs/tracing.md)（可替换的追踪抽象层、LangSmith 适配器、
+换 Langfuse/OTel/Phoenix 的改动量、采样与额度策略、历史数据迁移）。默认关闭，
+`TRACE_EXPORTERS=langsmith,jsonl` 开启；业务节点不需要写任何追踪代码。
+
 ## 代码结构
 
 ```
