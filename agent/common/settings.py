@@ -67,7 +67,7 @@ def build_database_dsn(
 
 
 def resolve_tls_verify(
-    settings: BaseSettings, *, extra_dirs: tuple[Path, ...] = ()
+    settings: BaseSettings, *, extra_dirs: tuple[Path, ...] | Path = ()
 ) -> bool | str:
     """把 LLM TLS 配置解析为 httpx verify 参数。
 
@@ -77,7 +77,13 @@ def resolve_tls_verify(
     - LLM_CA_CERT 为空且校验开启：返回 True，走系统 CA。
 
     相对路径依次在 图包根目录、工程根目录、extra_dirs、当前工作目录查找。
+
+    extra_dirs 允许直接传单个 Path（`(p)` 少写逗号的常见笔误会导致 Path
+    不可迭代），这里统一规范化成 tuple，避免加载期抛 TypeError。
     """
+    if isinstance(extra_dirs, (str, Path)):
+        extra_dirs = (Path(extra_dirs),)
+
     if not settings.LLM_TLS_VERIFY:
         logger.warning(
             "[llm] TLS 证书校验被显式关闭（LLM_TLS_VERIFY=false），仅限本地代理调试"

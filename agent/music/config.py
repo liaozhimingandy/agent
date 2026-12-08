@@ -24,10 +24,10 @@ MOCK_MODE = bool(_settings.MUSIC_STUDIO_MOCK)
 MUSIC_MODEL = _settings.MUSIC_MODEL
 
 
-# TLS 默认强校验（公共层统一解析 CA）；兼容原后端 .env 里以 backend 为基准的证书路径。
+# TLS 默认强校验（公共层统一解析 CA）；CA 证书也可能放在同级 music/ 目录下。
 _verify: bool | str = resolve_tls_verify(
     _settings,
-    extra_dirs=(ROOT_DIR.parent / "music"),
+    extra_dirs=(ROOT_DIR.parent / "music",),
 )
 _http_client = make_http_client(
     verify=_verify, read_timeout=_settings.LLM_READ_TIMEOUT
