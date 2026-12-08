@@ -490,6 +490,7 @@ LANGSMITH_PROJECT=agent-prod
 | **inputs/outputs 是空的** | ① 启动日志的 `capture_io=` ② IO 里有没有 `_io.captured=false` | ① `TRACE_CAPTURE_IO=false`（只记摘要，属配置）② 该 span 本身没调 `set_inputs`，或节点返回 `{}`（空 dict 不上报） |
 | 模型列/token/成本是空的 | llm run 的 `extra.metadata` | 缺 `ls_model_name`（由 `llm.model` 属性生成）或 `usage_metadata`（由 `llm.tokens.*` 属性生成）—— 检查是不是绕过了 `LLMInvoker` 直接调模型 |
 | trace id 与 run_id 对不上 | 根 run 的 `id` | 老版本没给根 run 传 `id`，SDK 按 start_time 生成了 UUID7 |
+| Studio 提示 `Upgrade your agent server for Studio tracing` | `GET /info` 的 `name` / `version` | 这条检查针对**官方 langgraph-api**（要求 ≥0.11.0 且带 session-name tracing）。本项目跑的是 `aegra-api`（`/info` 返回 `name=Aegra`），版本号是它自己的线，与 langgraph-api 无关；Aegra 只在 `run.start` 里收下 `langsmith_tracer` 参数，并未实现该链路。**属预期，不影响 Studio 的图/状态/时间轴**，本层上报已覆盖（按 `metadata.thread_id` 筛） |
 
 ### 8.3 性能开销（实测口径）
 
