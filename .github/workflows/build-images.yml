@@ -98,7 +98,11 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10
+        # 注意：setup-uv 已不再维护浮动大版本 tag（最后一个浮动 tag 是 v7，
+        # 之后的 8.x/9.x/10.x 只发布具体版本号），写 @v10 会解析失败：
+        #   Unable to resolve action `astral-sh/setup-uv@v10`
+        # 所以这里锁到具体版本；升级时改这一行即可。
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
