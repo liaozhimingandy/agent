@@ -43,21 +43,24 @@ COPY pyproject.toml uv.lock README.md ./
 # uv.lock 里每个包的下载地址是写死的（uv sync --frozen 不会重新解析），
 # 所以换源只改 --default-index 没用，必须同步改写锁文件里的 URL。
 # 仓库里的 uv.lock 保持官方源（给 CI 用），改写只发生在镜像层：
-#   registry  https://pypi.org/simple        -> ${base}/simple
-#   wheel     https://files.pythonhosted.org -> ${base}
-# （清华 / 阿里 / 腾讯等镜像站的包路径与官方一致，只换 host 前缀即可）
+#   registry  https://pypi.org/simple        -> ${index}/simple
+#   wheel     https://files.pythonhosted.org -> ${index}
+# 只支持路径结构与 PyPI 一致的镜像站（清华 / 阿里 / 腾讯 / 中科大等）。
 RUN set -eu; \
-    if [ "${PIP_INDEX_URL}" != "https://pypi.org/simple" ]; then \
-        base="${PIP_INDEX_URL%/simple}"; \
-        case "${base}" in \
+    index="${PIP_INDEX_URL%/}"; \
+    index="${index%/simple}"; \
+    if [ "${index}" = "https://pypi.org" ]; then \
+        echo "使用官方 PyPI 源，无需改写 uv.lock"; \
+    else \
+        case "${index}" in \
             *[!A-Za-z0-9.:/_-]*) \
-                echo "PIP_INDEX_URL 含不支持的字符，无法改写锁文件: ${base}" >&2; \
+                echo "PIP_INDEX_URL 含不支持的字符，无法改写锁文件: ${index}" >&2; \
                 exit 1 ;; \
         esac; \
-        echo "改写 uv.lock 源为 ${base}"; \
+        echo "改写 uv.lock 源为 ${index}"; \
         sed -i \
-            -e "s|https://pypi.org/simple|${base}/simple|g" \
-            -e "s|https://files.pythonhosted.org|${base}|g" \
+            -e "s|https://pypi.org/simple|${index}/simple|g" \
+            -e "s|https://files.pythonhosted.org|${index}|g" \
             uv.lock; \
     fi
 
