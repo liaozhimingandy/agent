@@ -95,6 +95,37 @@ docker compose up -d
 宿主机 `${MUSIC_DATA_DIR:-./data}:/app/data`，容器重建不丢失。健康检查用
 `/live`（不依赖 DB），监听容器内 2026 端口。
 
+### 连不上数据库？
+
+Aegra **不读 `.env` 文件**（`EnvBase` 没有 `env_file` 配置），只认容器内的进程环境变量。
+`DATABASE_URL` 为空时它会回退到 `POSTGRES_HOST`（默认 `localhost`）+ `POSTGRES_PORT`
+（默认 `5432`），日志表现为：
+
+```
+Could not connect to PostgreSQL error="... ('::1', 5432 ...), ('127.0.0.1', 5432)"
+```
+
+**这不是端口写死，是变量没注入**。按顺序排查：
+
+```bash
+# 1) 容器里到底有没有这个变量
+docker exec prod-oa-agent-api-01 env | grep -E "DATABASE_URL|POSTGRES_"
+
+# 2) compose 解析出的值（确认 .env 被读到、变量名没拼错）
+docker compose config | grep -A2 DATABASE_URL
+
+# 3) 改了 .env 却没重建容器 —— 最常见原因
+docker compose up -d --force-recreate
+```
+
+`docker compose restart` 和容器已存在时的 `up -d` 都**不会**重读 `env_file`，只有重建容器
+才会注入新环境变量。
+
+`host.docker.internal` 在 Linux 上不是内置的，compose 里已配
+`extra_hosts: host.docker.internal:host-gateway`；也可以直接把宿主机 IP 写进 DSN。
+若 6432 是 pgbouncer，注意用 **session** 池模式——asyncpg 依赖 prepared statements，
+transaction 模式会报 `prepared statement ... already exists`。
+
 构建时代理：容器内直连 PyPI 会超时，传入宿主机代理：
 
 ```bash

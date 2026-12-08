@@ -32,9 +32,20 @@ services:
       AEGRA_CONFIG: aegra.json
     # .env 同时用于 compose 变量替换和容器环境注入；
     # required: false 让尚未复制 .env 时也能 `docker compose config`。
+    #
+    # ⚠️ 改完 .env 必须重建容器才生效：
+    #   docker compose up -d --force-recreate
+    # `docker compose restart` 和容器已存在时的 `up -d` 都**不会**重读 env_file，
+    # 表现就是容器里还是旧配置（例如 DATABASE_URL 没生效、回退到 localhost:5432）。
     env_file:
       - path: .env
         required: false
+    # Linux 下 host.docker.internal 默认不解析（Docker Desktop 才自带），
+    # 这里映射到宿主机网关，.env 里的
+    #   DATABASE_URL=postgresql://user:pass@host.docker.internal:6432/db
+    # 才能在 Linux 服务器上连到宿主机（或宿主机侧代理/端口转发）的数据库。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       # 用 /live（不依赖 DB/checkpointer）做存活探测；容器内 Aegra 监听 2026。
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2026/live', timeout=3)"]
