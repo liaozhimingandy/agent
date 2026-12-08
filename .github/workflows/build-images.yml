@@ -1,0 +1,381 @@
+# 构建并推送 Aegra 镜像到 Docker Hub + 阿里云 ACR。
+#
+# 为什么两个仓库都推：Docker Hub 给海外/CI/公开场景用，阿里云 ACR 给国内云
+# 服务器拉取用（国内拉 Docker Hub 经常超时）。服务器只需要改 .env 里的
+# AEGRA_IMAGE 就能在两个来源之间切换，compose 文件不用动。
+#
+# 本仓库的镜像事实（改 Dockerfile 时请同步本文件）：
+#   - 构建上下文 = 仓库根目录（不是 backend/），Dockerfile 在根目录
+#   - 容器内监听 2026（Dockerfile EXPOSE / CMD）
+#   - 存活探测用 /live（不依赖 DB、免鉴权）；/health 依赖数据库，不适合做冒烟
+#   - 启动必须有 Postgres（Aegra 在 lifespan 里跑迁移 + 初始化 db_manager，
+#     没有 DATABASE_URL 会直接退出），所以冒烟测试要起一个 PG service
+#
+# 需要配置（Settings -> Secrets and variables -> Actions）：
+#   Secrets（可选，配了才推）
+#     DOCKERHUB_USERNAME   Docker Hub 用户名；**不配则整段 Docker Hub 发布跳过**
+#     DOCKERHUB_PASSWORD   对应用户密码 / Access Token
+#     ALIYUN_USERNAME      阿里云容器镜像服务的账号；**不配则阿里云发布跳过**
+#     ALIYUN_PASSWORD      对应密码 / 固定密码
+#   Variables（或 Secrets，二者皆可；工作流会同时读取，secrets 优先）
+#     IMAGE_NAME           镜像名，缺省 agent（compose 里 AEGRA_IMAGE 的服务名部分）
+#     DOCKERHUB_NAMESPACE  镜像命名空间，缺省用仓库 owner
+#     DOCKER_PLATFORMS     目标架构，缺省 linux/amd64；ARM 服务器填 linux/amd64,linux/arm64
+#     ALIYUN_REGISTRY      例：registry.cn-hangzhou.aliyuncs.com（和 ALIYUN_USERNAME 同时配才生效）
+#     ALIYUN_NAMESPACE     例：your-namespace
+#
+# 登录策略：**只在用户名 secret 存在时才登录对应仓库**——没配用户名就整段跳过，
+# 不会因缺密码而报错；对应的镜像名也只在登录成功时才拼进推送列表。
+#
+# 关键约束：GitHub Actions 的 if 表达式里**不能直接用 secrets 上下文**（会报
+# "Unrecognized named-value: 'secrets'"）。所以是否配置了仓库，先由
+# "Resolve registry flags" 步骤把 secret 注入到 env，再用脚本把「是否配置」
+# 写成 step output，后续步骤用 output 做 if 判断。vars 在 if 里可用，故
+# 架构判断（amd64？）直接用 vars 即可。
+#
+# 触发注意：paths 过滤器对 tag 推送不生效（GitHub 文档明确说明），所以打
+# v1.2.3 这类 tag 一定会触发构建，不受改动路径影响。
+
+name: Build and Push Images
+
+on:
+  push:
+    # 本地默认分支是 develop，main 预留（远程若把 develop 设为默认分支也照常工作）
+    branches: [main, develop]
+    tags: ["v*"]
+    paths:
+      - "agent/**"
+      - "article_graph.py"
+      - "music_graph.py"
+      - "aegra.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker-compose.yml"
+      - ".github/workflows/build-images.yml"
+  # PR 只做图加载校验（不构建镜像、不推送）
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "agent/**"
+      - "article_graph.py"
+      - "music_graph.py"
+      - "aegra.json"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/build-images.yml"
+  workflow_dispatch:
+
+# 同一个分支只保留最新一次构建；tag 推送不取消（发版镜像必须完整推完）。
+concurrency:
+  group: build-images-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  # 镜像名：默认 agent（与仓库名一致）；服务器用 AEGRA_IMAGE=<仓库前缀>/agent:latest
+  IMAGE_NAME: ${{ vars.IMAGE_NAME || 'agent' }}
+  # 命名空间没配时退回仓库 owner，fork 后也能直接用。
+  DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE || github.repository_owner }}
+  DOCKER_PLATFORMS: ${{ vars.DOCKER_PLATFORMS || 'linux/amd64' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 图加载校验：不需要数据库、不联网调模型，只验证 aegra.json 里的两个入口
+  # 能被 import、能装配成合法 StateGraph。镜像「构建成功」不代表图能用——
+  # 少个模块、少了 prompts 文件、边接错，只有真的加载一次才会暴露。
+  # ---------------------------------------------------------------------------
+  verify:
+    name: 图加载校验
+    runs-on: ubuntu-latest
+    # 装依赖 + 加载图，正常 2~4 分钟；卡住时尽早失败而不是吃满 6 小时
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # 按 uv.lock 安装依赖（不装项目自身，项目只是配置 + 图代码）
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev --no-install-project
+
+      # 复刻 Aegra 的加载方式：aegra.json 的 dependencies: ["./agent"] 会把
+      # agent/ 加进 sys.path，图入口再用 `from article.builder import server_graph`
+      # 这种绝对包导入。这里按同样顺序拼 sys.path，保证校验和线上一致。
+      - name: Validate graphs
+        run: |
+          set -euo pipefail
+          # 必须用 uv run：runner 自带的 python 是 3.12，项目 venv 才是 3.14 + 依赖
+          uv run --frozen python - <<'PY'
+          import importlib
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path.cwd()
+          sys.path.insert(0, str(root / "agent"))  # aegra.json: dependencies
+          sys.path.insert(0, str(root))
+
+          spec = json.loads((root / "aegra.json").read_text(encoding="utf-8"))
+          failed = []
+          for graph_id, entry in spec["graphs"].items():
+              file_part, _, func_name = entry.partition(":")
+              try:
+                  module = importlib.import_module(pathlib.Path(file_part).stem)
+                  builder = getattr(module, func_name)()
+                  # checkpointer=False：只做装配校验，不连数据库
+                  compiled = builder.compile(checkpointer=False)
+                  print(f"OK   {graph_id:8s} nodes={len(compiled.nodes)}")
+              except Exception as exc:  # noqa: BLE001 - 校验步骤要把错误都报出来
+                  failed.append(graph_id)
+                  print(f"FAIL {graph_id}: {type(exc).__name__}: {exc}")
+          if failed:
+              print(f"::error::图加载失败：{', '.join(failed)}")
+              sys.exit(1)
+          PY
+
+  build:
+    name: 构建并推送镜像
+    # PR 不构建镜像；push / tag / 手动触发才发版
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    # 单镜像 amd64 约 3~6 分钟；多架构 + 冷缓存留足余量
+    timeout-minutes: 40
+    # 冒烟测试要有库才能启动：Aegra 启动时跑迁移并初始化数据库连接池，
+    # 没有 Postgres 会直接退出。
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: aegra
+          POSTGRES_PASSWORD: aegra
+          POSTGRES_DB: aegra
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aegra -d aegra"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ARM 目标需要 QEMU 才能在 x86 runner 上跑 arm64 的构建；
+      # 只构建 amd64 时这两个步骤几乎零开销。
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # 把 secret 注入 env，再用脚本把「是否配置了某仓库」写成 step output。
+      # 后续登录 / 推送 / 冒烟步骤都基于这个 output 判断，避免在 if 里直接用 secrets。
+      - name: Resolve registry flags
+        id: registry
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          ALIYUN_USERNAME: ${{ secrets.ALIYUN_USERNAME || vars.ALIYUN_USERNAME }}
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY || vars.ALIYUN_REGISTRY }}
+          ALIYUN_NAMESPACE: ${{ secrets.ALIYUN_NAMESPACE || vars.ALIYUN_NAMESPACE }}
+        run: |
+          set -euo pipefail
+          # 诊断：只打印「是否配置」，绝不打印敏感值，方便定位到底哪个变量没配/放错位置。
+          echo "DOCKERHUB_USERNAME: $([ -n "${DOCKERHUB_USERNAME:-}" ] && echo set || echo EMPTY)"
+          echo "ALIYUN_USERNAME:    $([ -n "${ALIYUN_USERNAME:-}" ] && echo set || echo EMPTY)"
+          echo "ALIYUN_REGISTRY:    $([ -n "${ALIYUN_REGISTRY:-}" ] && echo set || echo EMPTY)"
+          echo "ALIYUN_NAMESPACE:   $([ -n "${ALIYUN_NAMESPACE:-}" ] && echo set || echo EMPTY)"
+          if [ -n "${DOCKERHUB_USERNAME:-}" ]; then
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "${ALIYUN_USERNAME:-}" ] && [ -n "${ALIYUN_REGISTRY:-}" ] && [ -n "${ALIYUN_NAMESPACE:-}" ]; then
+            echo "aliyun=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "aliyun=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Docker Hub：只在配了 DOCKERHUB_USERNAME 时登录，否则整段跳过。
+      - name: Log in to Docker Hub
+        if: ${{ steps.registry.outputs.dockerhub == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD || vars.DOCKERHUB_PASSWORD }}
+
+      # 阿里云：DOCKERHUB 那套独立；用户名 + 仓库地址 + 命名空间三者齐了才登录。
+      - name: Log in to Aliyun ACR
+        if: ${{ steps.registry.outputs.aliyun == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ALIYUN_REGISTRY || vars.ALIYUN_REGISTRY }}
+          username: ${{ secrets.ALIYUN_USERNAME || vars.ALIYUN_USERNAME }}
+          password: ${{ secrets.ALIYUN_PASSWORD || vars.ALIYUN_PASSWORD }}
+
+      # 用脚本动态拼镜像列表：登录了哪个仓库就推哪个，没登录的绝不出现，
+      # 否则会产生 "/agent" 这种非法镜像名直接报错。
+      - name: Resolve image names
+        id: images
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          ALIYUN_USERNAME: ${{ secrets.ALIYUN_USERNAME || vars.ALIYUN_USERNAME }}
+          ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY || vars.ALIYUN_REGISTRY }}
+          ALIYUN_NAMESPACE: ${{ secrets.ALIYUN_NAMESPACE || vars.ALIYUN_NAMESPACE }}
+        run: |
+          set -euo pipefail
+          names=""
+          if [ -n "${DOCKERHUB_USERNAME:-}" ]; then
+            names="${names}${names:+$'\n'}${DOCKERHUB_NAMESPACE}/${IMAGE_NAME}"
+          fi
+          if [ -n "${ALIYUN_USERNAME:-}" ] && [ -n "${ALIYUN_REGISTRY:-}" ] && [ -n "${ALIYUN_NAMESPACE:-}" ]; then
+            names="${names}${names:+$'\n'}${ALIYUN_REGISTRY}/${ALIYUN_NAMESPACE}/${IMAGE_NAME}"
+          fi
+          if [ -z "${names}" ]; then
+            echo "::error::未配置任何镜像仓库（请设置 DOCKERHUB_USERNAME 或 ALIYUN_USERNAME + ALIYUN_REGISTRY + ALIYUN_NAMESPACE），跳过构建推送。"
+            exit 1
+          fi
+          {
+            echo "list<<IMAGES_EOF"
+            echo "${names}"
+            echo "IMAGES_EOF"
+          } >> "${GITHUB_OUTPUT}"
+          echo "将推送："
+          echo "${names}"
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.images.outputs.list }}
+          labels: |
+            org.opencontainers.image.title=${{ env.IMAGE_NAME }}
+            org.opencontainers.image.description=Aegra / LangGraph 图服务（article + music）
+            org.opencontainers.image.licenses=Apache-2.0
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short,prefix=sha-
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          # 本项目是单镜像：上下文是仓库根目录，Dockerfile 也在根目录。
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ env.DOCKER_PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # 关键：关闭 provenance/SBOM 断言。build-push-action@v6 默认开启，
+          # 会额外推送一个 application/vnd.oci.empty.v1+json 断言清单，阿里云 ACR
+          # 不识别该 manifest class，报
+          #   denied: unknown manifest class for application/vnd.oci.empty.v1+json
+          # 关掉后只推真实镜像清单，阿里云/Docker Hub 都能正常接收。
+          provenance: false
+          sbom: false
+          # GHA 缓存；单镜像固定 scope，换 Dockerfile 也会按层命中。
+          cache-from: type=gha,scope=${{ env.IMAGE_NAME }}
+          cache-to: type=gha,mode=max,scope=${{ env.IMAGE_NAME }}
+
+      # 构建概述：把「推到了哪些仓库、镜像地址、本次标签」写进运行 Summary 页
+      # 面，同时在日志里用 group 折叠打印，方便一眼核对推送结果。
+      - name: 构建概述
+        if: ${{ steps.images.outputs.list != '' }}
+        env:
+          DOCKERHUB_PUSHED: ${{ steps.registry.outputs.dockerhub }}
+          ALIYUN_PUSHED: ${{ steps.registry.outputs.aliyun }}
+          IMAGES: ${{ steps.images.outputs.list }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          dh=$([ "${DOCKERHUB_PUSHED}" = "true" ] && echo "✅ 已推送" || echo "⏭️ 跳过（未配置 DOCKERHUB_USERNAME）")
+          acr=$([ "${ALIYUN_PUSHED}" = "true" ] && echo "✅ 已推送" || echo "⏭️ 跳过（未配置 ALIYUN_USERNAME/REGISTRY/NAMESPACE）")
+          {
+            echo "## 🐳 镜像构建概述"
+            echo ""
+            echo "**镜像**：\`${IMAGE_NAME}\`"
+            echo ""
+            echo "### 推送目标仓库"
+            echo "- Docker Hub：${dh}"
+            echo "- 阿里云 ACR：${acr}"
+            echo ""
+            echo "### 镜像地址（base）"
+            echo '```text'
+            echo "${IMAGES}"
+            echo '```'
+            echo ""
+            echo "### 本次标签"
+            echo '```text'
+            echo "${TAGS}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::group::🐳 镜像构建概述"
+          echo "镜像        : ${IMAGE_NAME}"
+          echo "Docker Hub  : ${dh}"
+          echo "阿里云 ACR  : ${acr}"
+          echo "镜像 base   :"
+          echo "${IMAGES}"
+          echo "标签        :"
+          echo "${TAGS}"
+          echo "::endgroup::"
+
+      # 冒烟测试：把刚推上去的镜像真的跑起来，确认进程能起、迁移能跑、
+      # /live 能返回。镜像「构建成功」不等于「能启动」——少个系统依赖、
+      # CA 文件没进镜像、图加载报错这类问题只有跑一次才会暴露。
+      # 合并到 build 任务内：job 级 if 同样不能用 secrets，放在同任务里用
+      # steps.registry.outputs 判断即可；amd64 架构判断用 vars（if 里可用）。
+      - name: Smoke test image
+        if: ${{ steps.images.outputs.list != '' && contains(vars.DOCKER_PLATFORMS || 'linux/amd64', 'amd64') }}
+        env:
+          IMAGES: ${{ steps.images.outputs.list }}
+        run: |
+          set -euo pipefail
+          # 取第一个仓库（Docker Hub 优先，其次阿里云 ACR）刚推上去的 sha 标签
+          image="$(printf '%s\n' "${IMAGES}" | head -n 1):sha-${GITHUB_SHA:0:7}"
+          echo "验证镜像：${image}"
+          docker pull "${image}"
+
+          docker rm -f aegra-smoke >/dev/null 2>&1 || true
+          # 容器内监听 2026；DATABASE_URL 指向 job 的 postgres service
+          # （容器默认网桥访问不到 runner 的 127.0.0.1，用 host-gateway）。
+          # MUSIC_STUDIO_MOCK=true：不联网、不需要 ACE-Step 密钥，音频走合成。
+          docker run -d --name aegra-smoke \
+            --add-host host.docker.internal:host-gateway \
+            -p 2026:2026 \
+            -e DATABASE_URL="postgresql://aegra:aegra@host.docker.internal:5432/aegra" \
+            -e AUTH_TYPE=noop \
+            -e MUSIC_STUDIO_MOCK=true \
+            "${image}"
+
+          for i in $(seq 1 45); do
+            if body="$(curl -fsS http://127.0.0.1:2026/live 2>/dev/null)"; then
+              echo "存活检查通过：${body}"
+              # 只打印图注册信息，不做断言（/info 内容随版本变化）
+              curl -fsS http://127.0.0.1:2026/info || true
+              echo "--- 容器日志 ---"
+              docker logs aegra-smoke
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "::error::镜像启动后 90 秒内 /live 未就绪"
+          echo "--- 容器状态 ---"
+          docker ps -a --filter name=aegra-smoke
+          echo "--- 容器日志 ---"
+          docker logs aegra-smoke || true
+          exit 1
+
+      - name: Cleanup smoke container
+        if: always()
+        run: docker rm -f aegra-smoke >/dev/null 2>&1 || true

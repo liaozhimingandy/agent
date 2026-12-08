@@ -103,5 +103,52 @@ docker build -f Dockerfile -t aegra:latest . \
   --build-arg HTTPS_PROXY=http://host.docker.internal:端口
 ```
 
-换 PyPI 源需注意：`uv.lock` 已绑定清华源 URL，`--build-arg PIP_INDEX_URL` 只影响
-安装 uv 本身；要换源需先在本地重新生成锁文件：`uv lock --default-index <新源>`。
+### PyPI 源
+
+镜像默认走**官方源**（`PIP_INDEX_URL=https://pypi.org/simple`），CI 与海外环境可直连。
+本地访问不了官方源时，构建时指定镜像站，Dockerfile 会同步改写 `uv.lock` 里的下载地址：
+
+```bash
+docker build -f Dockerfile -t aegra:latest . \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+原因：`uv sync --frozen` 不重新解析，每个包的 URL 都取自 `uv.lock`，只换
+`--default-index` 不会生效。仓库里的 `uv.lock` 始终保持官方源（给 CI 用），
+改写只发生在镜像层，不落盘、不影响本地开发。换源后若必须重新生成锁文件：
+
+```bash
+uv lock --default-index https://pypi.org/simple   # 仓库里保持官方源
+```
+
+## CI（GitHub Actions）
+
+`.github/workflows/build-images.yml` 负责构建并推送 `<命名空间>/agent` 镜像：
+
+| 阶段 | 触发 | 做什么 |
+| --- | --- | --- |
+| 图加载校验 | 所有触发 | `uv sync --frozen` 后按 `aegra.json` 的两个入口 import 并 `compile(checkpointer=False)`，不连数据库 |
+| 构建并推送 | push 到 `main`/`develop`、`v*` tag、手动触发 | 上下文 = **仓库根目录**（不是 `backend/`）；只推已配置账号的仓库 |
+| 冒烟测试 | 同上 | 起 Postgres service，把刚推的 `sha-` 镜像跑起来探测 `/live`（容器内 2026） |
+
+`push` 有路径过滤（`agent/**`、`pyproject.toml`、`uv.lock`、`Dockerfile`、`.dockerignore`、
+`aegra.json`、两个图入口、`docker-compose.yml`）；`pull_request` 只跑校验不构建镜像。
+路径过滤对 tag 推送不生效，所以打 tag 一定会发版。
+
+需要在 Settings → Secrets and variables → Actions 配置：
+
+| 名称 | 类型 | 作用 |
+| --- | --- | --- |
+| `DOCKERHUB_USERNAME` / `DOCKERHUB_PASSWORD` | Secret | 不配则跳过 Docker Hub |
+| `ALIYUN_USERNAME` / `ALIYUN_PASSWORD` | Secret | 阿里云 ACR 账号 |
+| `ALIYUN_REGISTRY` / `ALIYUN_NAMESPACE` | Secret 或 Variable | 二者与用户名齐了才推 ACR |
+| `IMAGE_NAME` | Variable | 镜像名，默认 `agent`（与 compose 的 `AEGRA_IMAGE` 对应） |
+| `DOCKERHUB_NAMESPACE` | Variable | 默认取仓库 owner |
+| `DOCKER_PLATFORMS` | Variable | 默认 `linux/amd64`；ARM 服务器填 `linux/amd64,linux/arm64` |
+
+两个仓库都没配时构建会以「未配置任何镜像仓库」直接失败，这是有意的——避免产生
+`/aegra` 这类非法镜像名。
+
+`uv.lock` 记录的是官方源 URL，CI 从官方源下载；本地构建用上面的 `PIP_INDEX_URL`
+换镜像站（见「PyPI 源」）。
+

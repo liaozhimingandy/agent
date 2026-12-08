@@ -16,6 +16,8 @@ dist/
 !.env.example
 
 .workbuddy/
+.github/
+data/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

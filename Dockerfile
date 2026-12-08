@@ -30,14 +30,39 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
 
-# 默认走清华 PyPI 镜像；换源：--build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+# 默认走官方 PyPI：GitHub Actions 等海外构建环境可直连，不必绕镜像站。
+# 本地构建访问不了官方源时，用 --build-arg 换成镜像站：
+#   docker build -t aegra:latest . \
+#     --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_INDEX_URL=https://pypi.org/simple
 
 # 用 uv 按锁文件安装依赖；--no-install-project 只装依赖，
 # 不把本项目当包安装（项目本身只是配置 + 图代码，复制到 /app 即可）。
 COPY pyproject.toml uv.lock README.md ./
+
+# uv.lock 里每个包的下载地址是写死的（uv sync --frozen 不会重新解析），
+# 所以换源只改 --default-index 没用，必须同步改写锁文件里的 URL。
+# 仓库里的 uv.lock 保持官方源（给 CI 用），改写只发生在镜像层：
+#   registry  https://pypi.org/simple        -> ${base}/simple
+#   wheel     https://files.pythonhosted.org -> ${base}
+# （清华 / 阿里 / 腾讯等镜像站的包路径与官方一致，只换 host 前缀即可）
+RUN set -eu; \
+    if [ "${PIP_INDEX_URL}" != "https://pypi.org/simple" ]; then \
+        base="${PIP_INDEX_URL%/simple}"; \
+        case "${base}" in \
+            *[!A-Za-z0-9.:/_-]*) \
+                echo "PIP_INDEX_URL 含不支持的字符，无法改写锁文件: ${base}" >&2; \
+                exit 1 ;; \
+        esac; \
+        echo "改写 uv.lock 源为 ${base}"; \
+        sed -i \
+            -e "s|https://pypi.org/simple|${base}/simple|g" \
+            -e "s|https://files.pythonhosted.org|${base}|g" \
+            uv.lock; \
+    fi
+
 RUN pip install --index-url "$PIP_INDEX_URL" uv \
-    && uv sync --frozen --no-dev --no-install-project --default-index "$PIP_INDEX_URL"
+    && uv sync --frozen --no-dev --no-install-project
 
 COPY aegra.json article_graph.py music_graph.py ./
 COPY agent/ ./agent/

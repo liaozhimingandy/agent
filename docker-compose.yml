@@ -15,6 +15,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # 构建期 PyPI 源：默认官方源（海外/CI 可直连）。
+      # 本地访问不了官方源时在 .env 里设 PIP_INDEX_URL=镜像站，Dockerfile 会
+      # 同步改写 uv.lock 里的下载地址（--frozen 不重新解析）。
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     image: ${AEGRA_IMAGE:-aegra:latest}
     restart: unless-stopped
     container_name: prod-oa-agent-api-01
