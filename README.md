@@ -9,6 +9,9 @@
 
 两个图共用同一套 `aegra.json`、`serve_local.py`、依赖与镜像，调用时通过图 ID 区分。
 
+**怎么调接口**：见 [`docs/api.md`](docs/api.md)（线上地址、assistant_id、输入输出字段、
+人工审核断点的 resume 写法、流式事件格式、错误码）。
+
 ## 代码结构
 
 ```
