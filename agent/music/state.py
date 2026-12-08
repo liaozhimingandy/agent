@@ -15,7 +15,7 @@ REVIEW_MODIFY = "modify"
 
 
 class MusicState(TypedDict):
-    song_id: str                 # 作品/线程标识，由调用方生成
+    song_id: str                 # 作品标识（可选）；产物目录按 thread_id 生成，不用它
     user_input: str              # 用户原始创作需求
     title: str                    # 用户提交的初始标题
     instrumental: bool           # 是否纯音乐

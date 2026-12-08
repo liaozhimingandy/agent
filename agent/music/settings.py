@@ -40,11 +40,15 @@ class GraphSettings(BaseGraphSettings):
     MUSIC_TIMEOUT: int = 1800
     MUSIC_DOWNLOAD_TIMEOUT: float = 120.0
     MUSIC_STUDIO_MOCK: bool = False
-    MUSIC_OUTPUT_DIR: str = "data/outputs"
+    MUSIC_OUTPUT_DIR: str = "data/music/outputs"
 
     @property
     def output_dir(self) -> Path:
-        """音频产物根目录；相对路径以 agent 工程根目录为基准。"""
+        """音频产物根目录；相对路径以 agent 工程根目录为基准。
+
+        实际产物落在 output_dir/<thread_id>/music/ 下（见 nodes._resolve_work_dir），
+        容器内即 /app/data/music/outputs/<thread_id>/music/。
+        """
         path = Path(self.MUSIC_OUTPUT_DIR)
         return path if path.is_absolute() else ROOT_DIR / path
 

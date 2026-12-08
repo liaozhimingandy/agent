@@ -15,7 +15,8 @@
     - 下载走 .part 临时文件 + 原子 rename，校验最小体积；
     - 日志里的 URL 去掉 query（预签名 token 不进日志）。
 
-音频产物写在 settings.output_dir/<safe_song_id>/music/ 下。
+音频产物写在 settings.output_dir/<thread_id>/music/ 下（无 thread_id 时退回
+song_id，两者都没有才用 unknown），容器内即 /app/data/music/outputs/<thread_id>/music/。
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ _MIN_AUDIO_BYTES = 1024  # 小于此值视为错误页/空响应
 
 
 def _safe_song_id(song_id: str | None) -> str:
-    """把外部传入的 song_id 净化成安全的目录名（白名单 + 长度限制）。"""
+    """把目录键（thread_id / song_id）净化成安全的目录名（白名单 + 长度限制）。"""
     cleaned = _SAFE_ID.sub("-", (song_id or "").strip())[:64].strip("-")
     return cleaned or "unknown"
 

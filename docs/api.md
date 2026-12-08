@@ -372,7 +372,7 @@ human_final_review      ★ 断点2：终审（pass / reject）
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `user_input` | string | **是** | 创作需求，自然语言描述 |
-| `song_id` | string | 建议 | 作品标识，同时作为产物目录名（会做路径净化） |
+| `song_id` | string | 否 | 作品标识，只用于日志/展示；**产物目录按 `thread_id` 生成**，不再依赖它 |
 | `title` | string | 否 | 初始标题，不给则由模型起名 |
 | `instrumental` | bool | 否 | `true` 生成纯音乐，默认 `false` |
 | `need_review` | bool | 否 | `true` 在生成音频前暂停确认歌词，默认 `false` |
@@ -448,13 +448,16 @@ music_generation 阶段5：提交生成任务 → 轮询 → 下载音频
 | `model` | 使用的模型名 |
 | `status` | `completed` |
 | `audio_url` | 远端音频 URL（可能带签名，会过期） |
-| `audio_path` | **容器内**文件路径，如 `/app/data/outputs/song-2026-001/music/final.wav` |
+| `audio_path` | **容器内**文件路径，如 `/app/data/music/outputs/<thread_id>/music/final_song.wav` |
+| `output_key` | 产物目录名，等于本次运行的 `thread_id` |
+| `output_dir` | 产物目录（容器内绝对路径） |
 | `duration` | 时长（秒） |
 | `title` | 歌曲标题 |
 | `prompt` | 实际使用的英文 style 提示词 |
 
 > ⚠️ **音频取不到是当前最大的使用障碍**：`audio_path` 是容器内路径，API 没有下载接口。
-> 文件实际落在宿主机 `${MUSIC_DATA_DIR:-./data}/outputs/<song_id>/music/`。
+> 文件实际落在宿主机 `${MUSIC_DATA_DIR:-./data}/music/outputs/<thread_id>/music/`。
+> 目录按 `thread_id` 隔离，同一个线程重复跑会覆盖自己，不同请求之间互不影响。
 > 要么由运维从宿主机取，要么给服务加一个静态文件路由（如 `/files/{path}`），
 > 要么直接用 `audio_url`（远端地址，但会过期）。需要的话可以补一个下载接口。
 
@@ -902,7 +905,7 @@ await fetch(`${BASE}/threads/${thread.thread_id}/runs/wait`, {
   `POST /threads/prune` 定期清，或给 thread 配 `ttl`。
 - 若 Postgres 前面是 pgbouncer（6432 端口），必须是 **session 池模式**，
   `transaction` 模式会报 `prepared statement already exists`。
-- 音频落在 `data/outputs/<song_id>/music/`，注意磁盘增长。
+- 音频落在 `data/music/outputs/<thread_id>/music/`（每个线程一个目录），注意磁盘增长。
 
 ### 安全
 

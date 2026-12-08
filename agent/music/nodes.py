@@ -17,8 +17,10 @@ builder.py / edges.py。
 from __future__ import annotations
 
 import json
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
 from . import prompts
@@ -216,17 +218,40 @@ def music_prompt(state: MusicState) -> MusicState:
     return {"music_plan": result}
 
 
-def music_generation(state: MusicState) -> MusicState:
+def _resolve_work_dir(
+    state: MusicState, config: Optional[RunnableConfig]
+) -> tuple[str, Path]:
+    """解析本次音频产物目录，返回 (目录键, 完整路径)。
+
+    优先级：LangGraph 注入的 thread_id > 调用方传入的 song_id > unknown。
+    thread_id 由平台按请求生成（UUID），天然隔离，避免 song_id 缺省时全部
+    写进 unknown/ 互相覆盖。
+
+    路径形态：<output_dir>/<目录键>/music，容器内即
+    /app/data/music/outputs/<thread_id>/music。
+    """
+    configurable = (config or {}).get("configurable") if isinstance(config, dict) else None
+    thread_id = str((configurable or {}).get("thread_id") or "").strip()
+    key = _safe_song_id(thread_id or state.get("song_id"))
+    if key == "unknown":
+        logger.warning(
+            "[music_generation] 既无 thread_id 也无 song_id，产物写入 unknown/ 目录，"
+            "多次运行会互相覆盖"
+        )
+    return key, get_graph_settings().output_dir / key / "music"
+
+
+def music_generation(
+    state: MusicState, config: Optional[RunnableConfig] = None
+) -> MusicState:
     """阶段5：按制作方案调用音乐接口并下载音频。"""
     plan = state.get("music_plan") or {}
     title = plan["song"]["title"]
     style = plan["music_prompts"]["style"]
     duration = int(plan["ace_music_settings"]["duration_seconds"])
     lyrics = "[Instrumental]" if state.get("instrumental") else flatten_lyrics(plan["song"]["lyrics"])
-    work_dir = (
-        get_graph_settings().output_dir / _safe_song_id(state.get("song_id")) / "music"
-    )
-    logger.info(f"[music_generation] 生成歌曲《{title}》（{duration} 秒）")
+    output_key, work_dir = _resolve_work_dir(state, config)
+    logger.info(f"[music_generation] 生成歌曲《{title}》（{duration} 秒）-> {work_dir}")
     result = get_provider().generate(
         prompt=style, lyrics=lyrics, duration=duration, work_dir=work_dir
     )
@@ -236,5 +261,7 @@ def music_generation(state: MusicState) -> MusicState:
             "title": title,
             "prompt": style,
             "duration": duration,
+            "output_key": output_key,
+            "output_dir": str(work_dir),
         }
     }
