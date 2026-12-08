@@ -59,7 +59,9 @@ class SpanData:
     name: str; kind: str                    # node / llm / http / tool / review / run
     start_ns: int; end_ns: int
     status: str                             # ok / error / interrupted / cancelled
-    attributes: dict[str, Any]              # 已脱敏
+    attributes: dict[str, Any]              # 指标与元数据，已脱敏（→ extra.metadata）
+    inputs: dict[str, Any] | None           # 输入内容，已脱敏 + 预算裁剪
+    outputs: dict[str, Any] | None          # 输出内容，已脱敏 + 预算裁剪
     events: list[dict[str, Any]]
     error: str | None
 
@@ -69,8 +71,21 @@ class TraceData:
     started_ns: int; ended_ns: int
     run_id: str; thread_id: str; user_id: str; graph_id: str; env: str
     tags: list[str]; spans: list[SpanData]
+    inputs: dict[str, Any] | None           # 由 span 推导：入口输入 / 出口输出
+    outputs: dict[str, Any] | None
     sampled: bool; sample_reason: str; forced: bool; dropped_spans: int
 ```
+
+**属性与 IO 是两类东西，不要混**：
+
+| | `attributes` | `inputs` / `outputs` |
+| --- | --- | --- |
+| 内容 | token 数、模型名、状态码、节点名 | state、提示词、模型回复、响应体 |
+| 特征 | 扁平、小、可聚合、可建索引 | 结构化、大、需脱敏与预算控制 |
+| LangSmith | `extra.metadata` | `inputs` / `outputs` |
+| OTel | span attributes | `input.value` / `output.value` |
+
+混在一起会导致两个后果：指标被大文本淹没（聚合查询变慢），或者大文本被当成标签建索引（额度爆炸）。
 
 `trace_id` 的取值有讲究：**run_id 是 UUID 时直接复用其 32 位十六进制**。
 这样换到 OTel / Langfuse 后，按 run_id 派生的 trace 与本层 trace 是同一个 id，
@@ -99,14 +114,17 @@ from common.tracing import span, trace_run
 
 # 1) 给外部 IO 打一个 span（可选，非必须）
 with span("ace_step.generate", kind="http", duration=30) as sp:
-    sp.set_attribute("music.task_id", task_id)
+    sp.set_attribute("music.task_id", task_id)   # 指标
+    sp.set_inputs({"prompt": style, "lyrics": lyrics})   # 内容（可选）
+    sp.set_outputs(result)
 
 # 2) 自己控制执行边界时（CLI / worker），显式界定一条 trace
 with trace_run("batch.run", graph_id="article", thread_id=tid):
     ...
 ```
 
-节点 span、LLM span **不需要业务写任何代码**，由注入点自动产生。
+节点 span、LLM span **不需要业务写任何代码**，由注入点自动产生（节点的 `state`
+与返回的 update、LLM 的 messages 都会自动落到 `inputs` / `outputs`）。
 
 ---
 
@@ -120,12 +138,15 @@ with trace_run("batch.run", graph_id="article", thread_id=tid):
 边跑边发等于先付流量再决定要不要，所以先缓冲，收尾时重建调用树一次性投递：
 
 ```python
-root = RunTree(name=trace.name, run_type="chain", client=client,
-               project_name=project, extra={"metadata": trace.attributes()})
+root = RunTree(id=uuid(trace.trace_id), name=trace.name, run_type="chain",
+               inputs=trace.inputs, client=client, project_name=project,
+               extra={"metadata": trace.attributes()})
 for span in trace.spans:                       # 已按 start_ns 排序
     parent = nodes.get(span.parent_id) or root
-    child = parent.create_child(name=span.name, run_type=..., run_id=...)
-    child.end(error=span.error, status="interrupted" if ... else None)
+    child = parent.create_child(name=span.name, run_type=..., run_id=uuid(span.span_id),
+                                inputs=span.inputs, extra={"metadata": span.attributes})
+    child.end(outputs=span.outputs, error=span.error, events=..., status=...)
+root.end(outputs=trace.outputs)
 root.post(exclude_child_runs=False)            # 递归投递，一条 trace 一次往返
 ```
 
@@ -140,13 +161,69 @@ root.post(exclude_child_runs=False)            # 递归投递，一条 trace 一
   所有属性进 `extra.metadata`，`thread_id` / `user_id` 同时写 `langfuse_*` 前缀字段，
   将来导入 Langfuse 时可直接提升为 trace 级字段。
 
-### 3.2 已知取舍
+### 3.2 字段映射（对齐官方 run data format）
+
+参考 <https://docs.langchain.com/langsmith/run-data-format>。一个 run 的关键字段：
+
+| LangSmith 字段 | 本层来源 | 说明 |
+| --- | --- | --- |
+| `id` | `trace.trace_id`（根）/ `span.span_id`（子） | **必须显式传**，否则 SDK 按 start_time 生成 UUID7，与 OTel/归档对不上 |
+| `name` | `trace.name` / `span.name` | 根 run 形如 `article.run` |
+| `run_type` | `kind` | `chain` / `llm` / `tool` |
+| `inputs` | `trace.inputs` / `span.inputs` | 根：入口 state；节点：节点看到的 state |
+| `outputs` | `trace.outputs` / `span.outputs` | 根：出口输出；节点：返回的 update |
+| `extra.metadata` | `attributes` | 会**继承给所有子 run**，所以 `thread_id` 在任意节点都能过滤 |
+| `events` | `span.events` | 映射为 `{name, time, kwargs}` |
+| `error` / `status` | `span.error` / `status` | `interrupted` 走 `status`，不算失败 |
+
+`trace_id` 的规则：根 run 的 `id` 就是 `trace_id`，因此**必须**把 `trace.trace_id`
+当 `id` 传进去，否则 LangSmith 里的 trace id 是随机的，和 run_id / OTel trace 全部脱钩。
+
+`span_id` 是本层 16 位十六进制（与 OTel 64-bit span_id 同源），转 UUID 时左补零到
+32 位 —— 低 16 位保持不变，两个后端可以互相定位。直接用 `uuid.UUID(hex=16位)`
+会抛 `ValueError`（以前静默退回随机 UUID，等于 id 全丢）。
+
+### 3.3 LLM run 的四个硬要求
+
+官方 `Log LLM calls` 明确要求，缺一项 UI 上就少一块信息：
+
+| 要求 | 不做的后果 | 本层做法 |
+| --- | --- | --- |
+| `run_type="llm"` | 没有对话渲染、没有 token/成本列 | `kind=llm → run_type=llm` |
+| inputs/outputs 用 messages 格式 | 只能看到一团 JSON | `{"messages": [{"role","content"}]}` |
+| `metadata.ls_provider` + `ls_model_name` | 模型列空、成本算不出来 | 由 `llm.model` 属性 + `LANGSMITH_PROVIDER` 生成 |
+| outputs 里带 `usage_metadata` | token 数、成本全空 | 由 `llm.tokens.*` 属性还原 |
+
+实际落库的样子（本地实测）：
+
+```jsonc
+// inputs
+{"messages": [
+  {"role": "system", "content": "你是资深编辑……"},
+  {"role": "user",   "content": "写一篇关于 AI 写作的文章"}
+]}
+// outputs
+{"messages": [{"role": "assistant", "content": "……"}],
+ "usage_metadata": {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160},
+ "llm_output": {"token_usage": {"prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160},
+                "model_name": "aim-1"}}
+// extra.metadata
+{"llm.model": "aim-1", "ls_model_name": "aim-1", "ls_provider": "openai",
+ "usage_metadata": {...}, "thread_id": "…", "user_id": "…", "graph_id": "article"}
+```
+
+> `content` 必须是**字符串**。一旦把 content 写成 dict（比如结构化摘要），
+> LangSmith 的消息渲染和 Playground 复跑都会失效 —— 所以关闭捕获时用的是
+> `[not captured] 1234 chars sha256:abcd…` 这种占位字符串，而不是结构化摘要。
+
+### 3.4 已知取舍
 
 | 取舍 | 影响 | 缓解 |
 | --- | --- | --- |
-| 不记录 LangGraph 的 state 快照 | LangSmith 上看不到节点输入输出全文 | 默认就不该把整份 state 上报（体积+脱敏风险）；需要时用 `TRACE_CAPTURE_IO` |
+| 节点 IO 记的是**整份 state**（不是增量） | 单 span 体积随 state 增长 | `TRACE_MAX_TEXT` 限单值、`TRACE_MAX_IO_CHARS` 限单 span 总量，超预算按比例压缩且不丢键 |
 | 一条 trace 一次 `post` | 长 trace 首次可见有延迟 | 上报在后台线程，不影响业务；LangSmith 侧本就异步入库 |
 | 不做流式 patch | 运行中的 trace 在 UI 上看不到中间态 | 需要"实时看"时用 Aegra 原生 OTel 链路（见 §4.3） |
+| 根 run 之外可能多一层 `graph.step` | 显式边界的 trace 会多一张卡片 | 命名可区分（`article.run` vs `graph.step`），且它带的是精确的段边界信息 |
 
 ---
 
@@ -276,14 +353,21 @@ with span("外部接口", kind="http", **{"http.url": url}):
 | `graph_id` | `configurable.graph_id` | 区分 article / music |
 | `priority` / `trace_force` | `metadata.*` / `tags` | 见 §6.2 |
 
-### 6.5 脱敏规则
+### 6.5 脱敏规则与 IO 预算
 
 - 键名黑名单（带边界匹配）：`api_key` / `access_token` / `password` / `authorization` / `cookie` / `dsn` …
   → 整值 `[redacted]`。注意 `llm.tokens.total` 这类用量指标**不会**被误伤（边界匹配，`tokens` ≠ `token`）。
 - 值模式：`sk-xxx`、`Bearer xxx`、JWT、手机号、邮箱、身份证、银行卡 → 局部替换。
-- 长文本：截断到 `TRACE_MAX_TEXT`（默认 2000）并标注被截长度。
-- **默认不落原文**：`TRACE_CAPTURE_IO=false` 时，提示词与响应只记 `{chars, sha256[:12]}`，
-  足够判断"两次调用是否同一输入"，但看不到内容。
+- 长文本：单值截断到 `TRACE_MAX_TEXT`（默认 4000）并标注被截长度。
+- 单 span 的 IO 总量受 `TRACE_MAX_IO_CHARS`（默认 16000）约束：超预算时**按比例压缩
+  每个字符串、不丢键**，再不行才退化为摘要（`{"_io": {...}}`）。
+- **默认捕获原文**（`TRACE_CAPTURE_IO=true`）：脱敏后落 `inputs` / `outputs`，
+  这样 LangSmith 上能看到真实的提示词与 state。需要"只看形状不看内容"时置 `false`，
+  此时 IO 变成 `{"_io": {"captured": false, "keys": [...], "chars": N, "sha256": "…"}}`
+  —— 仍然能看出"这个节点收到了什么形状的输入、两次调用是否同一份"，
+  而不是一片空白（空白无法区分"没采集"和"确实是空"）。
+
+处理顺序是 **先脱敏再截断**：反过来的话，一个被截断的密钥前半段会原样留在上报里。
 
 ### 6.6 额度与降级
 
@@ -403,6 +487,9 @@ LANGSMITH_PROJECT=agent-prod
 | trace 里缺 span | `dropped_spans` / `active_sessions` | 撞到每分钟 span 额度，或 trace 被空闲提前收尾 |
 | 上报时好时坏 | `breaker_open` / `failed_exports` | 后端限流或网络抖动，熔断中 |
 | 有敏感信息 | `TRACE_CAPTURE_IO` | 打开了原文捕获；先关掉再排查脱敏规则 |
+| **inputs/outputs 是空的** | ① 启动日志的 `capture_io=` ② IO 里有没有 `_io.captured=false` | ① `TRACE_CAPTURE_IO=false`（只记摘要，属配置）② 该 span 本身没调 `set_inputs`，或节点返回 `{}`（空 dict 不上报） |
+| 模型列/token/成本是空的 | llm run 的 `extra.metadata` | 缺 `ls_model_name`（由 `llm.model` 属性生成）或 `usage_metadata`（由 `llm.tokens.*` 属性生成）—— 检查是不是绕过了 `LLMInvoker` 直接调模型 |
+| trace id 与 run_id 对不上 | 根 run 的 `id` | 老版本没给根 run 传 `id`，SDK 按 start_time 生成了 UUID7 |
 
 ### 8.3 性能开销（实测口径）
 
@@ -419,5 +506,5 @@ LANGSMITH_PROJECT=agent-prod
 | 自建抽象而非直接用 LangSmith SDK | 直接 `@traceable` | 换后端成本从"N 个文件"降到"1 个文件"；采样/脱敏/额度有统一落点 |
 | 缓冲后重建（tail-based） | 边跑边发（head-only） | 用户要求"异常/中断强制整条上报"，head-only 做不到 |
 | 空闲收尾 60s | 精确 run 结束事件 | Aegra 直接调图，拿不到生命周期；60s 延迟对可观测性可接受，error/interrupt 是立即收尾 |
-| 默认不落提示词原文 | 默认全量记录 | 泄露风险 + 体积；需要时一个开关，且仍走脱敏 |
+| 默认捕获 IO（脱敏+预算） | 默认关闭 | trace 里看不到输入输出等于没用；风险用脱敏 + `TRACE_MAX_TEXT` + `TRACE_MAX_IO_CHARS` 控制，需要时一个开关关掉 |
 | 默认 JSONL 归档 | 只依赖厂商 | 迁移时数据在自己手里，厂商导出能力不可依赖 |

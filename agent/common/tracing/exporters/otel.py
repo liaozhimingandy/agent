@@ -8,6 +8,8 @@ OTLP，换厂商往往只是换 endpoint 与 header，本层代码零改动。
       trace_id 与 run_id 派生的 id 一致（与 Aegra 原生 OTel 链路可对齐）；
     - 父子关系用 ``trace.set_span_in_context`` 传递，不依赖当前线程的活跃 span；
     - 属性值统一转成 OTel 支持的类型，``None`` 直接丢弃（否则 SDK 会告警）；
+    - 输入/输出写 ``input.value`` / ``output.value``（OTel GenAI 语义约定，
+      Langfuse、Phoenix、Arize 都按这两个键取内容），不写厂商私有字段；
     - 只建 provider，不 ``set_tracer_provider`` 全局，避免与 Aegra 自己的
       OTel 初始化互相覆盖。
 """
@@ -20,7 +22,12 @@ from typing import Any, Iterable
 from opentelemetry.sdk.trace.id_generator import IdGenerator
 
 from ..contract import KIND_LLM, KIND_TOOL, Status
+from ..sanitize import dump_json
 from .base import BaseExporter
+
+# 单个 span 的 IO 属性上限：多数 OTLP 后端对单 span 有 32KB 量级的限制，
+# 超出会被整条丢弃，宁可截断也不要丢 span。
+_IO_ATTR_LIMIT = 6000
 
 _OTEL_KIND = {
     KIND_LLM: "client",
@@ -128,7 +135,7 @@ class OtelExporter(BaseExporter):
                 name=span["name"],
                 context=parent_ctx,
                 kind=SpanKind.CLIENT if span["kind"] in _OTEL_KIND else SpanKind.INTERNAL,
-                attributes=_otel_attrs(span.get("attributes")),
+                attributes=_with_io(_otel_attrs(span.get("attributes")), span),
                 start_time=span["start_ns"],
             )
             if span.get("error") or span.get("status") == Status.ERROR:
@@ -152,6 +159,18 @@ class OtelExporter(BaseExporter):
             self._provider.shutdown()
         except Exception:
             pass
+
+
+def _with_io(attrs: dict[str, Any], span: dict[str, Any]) -> dict[str, Any]:
+    """把输入/输出并入属性：``input.value`` / ``output.value``（OTel GenAI 约定）。"""
+    for key, value in (("input.value", span.get("inputs")), ("output.value", span.get("outputs"))):
+        if not value:
+            continue
+        text = dump_json(value)
+        if len(text) > _IO_ATTR_LIMIT:
+            text = text[:_IO_ATTR_LIMIT] + f"…[+{len(text) - _IO_ATTR_LIMIT} chars]"
+        attrs[key] = text
+    return attrs
 
 
 def _otel_attrs(attrs: dict[str, Any] | None) -> dict[str, Any]:

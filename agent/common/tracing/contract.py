@@ -7,7 +7,15 @@
 术语：
     Trace  一次图执行（run）的完整调用树；
     Span   树上的一个节点（图节点、LLM 调用、外部 HTTP、人工审核）；
-    Attr   键值对，统一用点分命名（``llm.model`` / ``node.name``）。
+    Attr   键值对，统一用点分命名（``llm.model`` / ``node.name``）—— 放**指标与元数据**；
+    IO     span 的输入/输出内容 —— 放**业务数据**（state、提示词、模型回复）。
+
+属性与 IO 分开的原因：
+    属性是扁平的、可聚合的（token 数、模型名、状态码），后端可以建索引；
+    IO 是结构化的、体积大、需要脱敏与预算控制，后端只做展示。
+    LangSmith 把前者写进 ``extra.metadata``、后者写进 ``inputs`` / ``outputs``；
+    OTel 前者是 span attributes、后者是 ``input.value`` / ``output.value``。
+    混在一起会导致"要么指标被大文本淹没，要么大文本被当成标签建索引"。
 """
 
 from __future__ import annotations
@@ -46,6 +54,9 @@ class SpanData:
     end_ns: int
     status: str = Status.OK
     attributes: dict[str, Any] = field(default_factory=dict)
+    # 输入/输出：已完成脱敏、截断与预算裁剪，可直接序列化
+    inputs: dict[str, Any] | None = None
+    outputs: dict[str, Any] | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
@@ -71,6 +82,10 @@ class TraceData:
     env: str = ""
     tags: list[str] = field(default_factory=list)
     spans: list[SpanData] = field(default_factory=list)
+    # trace 级输入/输出：由会话收尾时从 span 推导（入口节点的输入 / 出口节点的输出），
+    # 对应 LangSmith 根 run 的 inputs / outputs —— 列表页一眼能看到"这次跑了什么"。
+    inputs: dict[str, Any] | None = None
+    outputs: dict[str, Any] | None = None
     # 采样与降级信息：事后排查"为什么这条没上报"时唯一可靠依据
     sampled: bool = False
     sample_reason: str = ""

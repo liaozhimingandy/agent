@@ -72,8 +72,13 @@ class GraphRuntime:
             # 显式 trace 边界：脚本/worker 路径能精确知道一段执行何时结束。
             # Aegra 直接调图不走这里，那条路径由节点包装器 + 空闲收尾负责。
             with trace_run("graph.step", thread_id=thread_id) as run_span:
+                if run_span is not None:
+                    # 显式边界顺带声明"这段执行吃了什么"：Command/None 续跑场景
+                    # 输入不是完整 state，所以只记原始入参，由脱敏层处理形状。
+                    run_span.set_inputs({"input": step_input})
                 result = self._run_step(step_input, thread_id)
                 if run_span is not None:
+                    run_span.set_outputs(result)
                     run_span.set_attributes(
                         {
                             "run.status": result.get("status", ""),

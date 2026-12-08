@@ -23,12 +23,22 @@ _STOP = object()
 
 
 def estimate_bytes(trace: TraceData) -> int:
-    """粗估上报体积，用于每日字节额度；不序列化，避免占用后台线程太多 CPU。"""
+    """粗估上报体积，用于每日字节额度；不序列化，避免占用后台线程太多 CPU。
+
+    IO 是体积的主要来源（单条 span 上限 ``TRACE_MAX_IO_CHARS``），必须计入，
+    否则额度形同虚设。
+    """
     size = 256
+    for payload in (trace.inputs, trace.outputs):
+        if payload:
+            size += len(str(payload))
     for span in trace.spans:
         size += 128 + len(span.name)
         for key, value in span.attributes.items():
             size += len(str(key)) + len(str(value))
+        for payload in (span.inputs, span.outputs):
+            if payload:
+                size += len(str(payload))
         for event in span.events:
             size += 64 + len(str(event.get("attrs")))
     return size

@@ -17,10 +17,11 @@ import uuid
 from contextvars import ContextVar
 from typing import Any, Callable
 
-from .contract import SpanData, Status, TraceData, now_ns
+from .contract import KIND_RUN, SpanData, Status, TraceData, now_ns
 from .context import TraceContext
-from .sanitize import sanitize_attrs, sanitize
+from .sanitize import sanitize_attrs, sanitize_io, sanitize
 from .settings import TracingSettings
+from ..logger import logger
 
 # 当前 span（按线程/协程隔离），用于自动推导 parent
 _CURRENT_SPAN: ContextVar["Span | None"] = ContextVar("trace_current_span", default=None)
@@ -39,6 +40,8 @@ class Span:
         "_parent_id",
         "_start_ns",
         "_attrs",
+        "_inputs",
+        "_outputs",
         "_events",
         "_status",
         "_error",
@@ -61,6 +64,8 @@ class Span:
         self._parent_id = parent_id
         self._start_ns = now_ns()
         self._attrs: dict[str, Any] = dict(attributes or {})
+        self._inputs: dict[str, Any] | None = None
+        self._outputs: dict[str, Any] | None = None
         self._events: list[dict[str, Any]] = []
         self._status = Status.OK
         self._error: str | None = None
@@ -98,6 +103,24 @@ class Span:
             return
         self._attrs.update(attributes)
 
+    # ---- 输入/输出 ----
+    def set_inputs(self, value: Any) -> None:
+        """记录 span 输入（节点 state / 消息列表 / 请求体）。
+
+        在写入时**立即**脱敏与裁剪，而不是等收尾：一是避免长时间持有业务大对象
+        的引用（trace 可能跨越几十秒的 LLM 调用），二是把 CPU 成本摊到各节点，
+        不集中压在收尾线程上。
+        """
+        if self._ended or value is None:
+            return
+        self._inputs = self._session._sanitize_io(value)
+
+    def set_outputs(self, value: Any) -> None:
+        """记录 span 输出（节点返回的 update / 模型回复 / 响应体）。"""
+        if self._ended or value is None:
+            return
+        self._outputs = self._session._sanitize_io(value)
+
     def add_event(self, name: str, **attributes: Any) -> None:
         if self._ended or len(self._events) >= 32:
             return
@@ -121,6 +144,30 @@ class Span:
         if status is not None:
             self._status = status
         self._session._close_span(self)
+
+
+def _trace_io(spans: list[SpanData], field_name: str) -> dict[str, Any] | None:
+    """从 span 推导 trace 级输入/输出。
+
+    规则：
+        - 优先取显式 trace 边界 span（``trace_run`` 产生的 KIND_RUN）的 IO —— 那是
+          调用方明确声明的"这次执行吃了什么、吐了什么"；
+        - 否则取时间上的第一个（输入）/ 最后一个（输出）有 IO 的 span，也就是
+          入口节点的 state 与出口节点的返回值。
+
+    这样 LangSmith 列表页的根 run 不会是一片空白，点进去也能直接看到整条链路的
+    起止数据，而不必逐个节点翻。
+    """
+    candidates = [span for span in spans if getattr(span, field_name)]
+    if not candidates:
+        return None
+    for span in candidates:
+        if span.kind == KIND_RUN:
+            return getattr(span, field_name)
+    if field_name == "outputs":
+        # 输出按结束时间取最后一条：并行分支里 start 最早的不一定是最后完成的
+        return getattr(max(candidates, key=lambda item: item.end_ns), field_name)
+    return getattr(min(candidates, key=lambda item: item.start_ns), field_name)
 
 
 def _is_interrupt(exc: BaseException | None) -> bool:
@@ -179,6 +226,20 @@ class TraceSession:
         with self._lock:
             return not self._finished and self._open == 0
 
+    # ---- IO ----
+    def _sanitize_io(self, value: Any) -> dict[str, Any] | None:
+        """统一走脱敏 + 预算裁剪（capture 开关在 sanitize_io 内部判定）。"""
+        try:
+            return sanitize_io(
+                value,
+                capture=self._settings.TRACE_CAPTURE_IO,
+                max_text=self._settings.TRACE_MAX_TEXT,
+                max_chars=self._settings.TRACE_MAX_IO_CHARS,
+            )
+        except Exception as exc:  # pragma: no cover - IO 采集不允许影响业务
+            logger.debug(f"[tracing] IO 采集失败（已忽略）：{exc}")
+            return None
+
     # ---- span ----
     def start_span(
         self, name: str, kind: str, attributes: dict[str, Any] | None = None
@@ -211,6 +272,8 @@ class TraceSession:
             end_ns=now_ns(),
             status=span._status,
             attributes=attrs,
+            inputs=span._inputs,
+            outputs=span._outputs,
             events=[dict(event) for event in span._events],
             error=span._error,
         )
@@ -250,6 +313,8 @@ class TraceSession:
             env=self.ctx.env,
             tags=list(self.ctx.tags),
             spans=spans,
+            inputs=_trace_io(spans, "inputs"),
+            outputs=_trace_io(spans, "outputs"),
             sampled=self.sampled,
             sample_reason=self.sample_reason,
             forced=self.ctx.force,
@@ -280,6 +345,8 @@ class _DeadSpan(Span):
         self._parent_id = None
         self._start_ns = now_ns()
         self._attrs = {}
+        self._inputs = None
+        self._outputs = None
         self._events = []
         self._status = Status.OK
         self._error = None
@@ -296,6 +363,12 @@ class _DeadSpan(Span):
         return None
 
     def set_attributes(self, attributes: dict[str, Any] | None) -> None:
+        return None
+
+    def set_inputs(self, value: Any) -> None:
+        return None
+
+    def set_outputs(self, value: Any) -> None:
         return None
 
     def add_event(self, name: str, **attributes: Any) -> None:

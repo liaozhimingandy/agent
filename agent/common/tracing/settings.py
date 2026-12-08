@@ -46,9 +46,12 @@ class TracingSettings(BaseSettings):
     # 未命中采样时是否仍缓冲整条 trace（用于事后按 error/interrupt 翻案）
     TRACE_TAIL_SAMPLING: bool = True
 
-    # ---- 内容捕获（默认只记长度与摘要，不记原文）----
-    TRACE_CAPTURE_IO: bool = False
-    TRACE_MAX_TEXT: int = Field(default=2000, gt=0)
+    # ---- 内容捕获（默认捕获：脱敏 + 截断 + 预算，见 sanitize.sanitize_io）----
+    # 关掉后 trace 里只留"键名 + 字符数 + sha256"，不再落提示词/回复原文。
+    TRACE_CAPTURE_IO: bool = True
+    TRACE_MAX_TEXT: int = Field(default=4000, gt=0)
+    # 单条 span 的输入/输出总量预算（字符）；超预算按比例压缩字符串，键不丢
+    TRACE_MAX_IO_CHARS: int = Field(default=16000, gt=0)
     TRACE_MAX_ATTRS: int = Field(default=64, gt=0)
     TRACE_MAX_SPANS_PER_TRACE: int = Field(default=256, gt=0)
     TRACE_IDLE_FLUSH_SECONDS: float = Field(default=60.0, gt=0)
@@ -69,6 +72,9 @@ class TracingSettings(BaseSettings):
     LANGSMITH_API_KEY: str = ""
     LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
     LANGSMITH_PROJECT: str = "agent"
+    # llm run 的 ls_provider：LangSmith 靠它 + ls_model_name 做模型识别与成本估算。
+    # 我们统一走 OpenAI 兼容网关，模型名取 span 属性里的 llm.model。
+    LANGSMITH_PROVIDER: str = "openai"
 
     # ---- OTel 适配器（Langfuse / Phoenix / 任意 OTLP）----
     TRACE_OTLP_ENDPOINT: str = ""

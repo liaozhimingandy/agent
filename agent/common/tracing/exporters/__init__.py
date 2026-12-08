@@ -53,6 +53,7 @@ def _create(name: str, settings: TracingSettings) -> BaseExporter | None:
             api_key=settings.LANGSMITH_API_KEY,
             endpoint=settings.LANGSMITH_ENDPOINT,
             project=settings.LANGSMITH_PROJECT,
+            provider=settings.LANGSMITH_PROVIDER,
         )
     if name == "otel":
         from .otel import OtelExporter

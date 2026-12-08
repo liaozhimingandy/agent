@@ -58,7 +58,10 @@ class TracingCore:
                 f"[tracing] 已启用：env={self.settings.env} "
                 f"exporters={[e.name for e in self.exporters]} "
                 f"rate={self.settings.TRACE_SAMPLE_RATE} "
-                f"tail={self.settings.TRACE_TAIL_SAMPLING}"
+                f"tail={self.settings.TRACE_TAIL_SAMPLING} "
+                f"capture_io={self.settings.TRACE_CAPTURE_IO} "
+                f"max_text={self.settings.TRACE_MAX_TEXT} "
+                f"max_io_chars={self.settings.TRACE_MAX_IO_CHARS}"
             )
             self._start_sweeper()
             atexit.register(self.close)

@@ -84,12 +84,18 @@ def instrument_node(name: str, fn: Callable) -> Callable:
         terminal: str | None = None
         try:
             with core.span(name, "node", {"node.name": name}) as span:
+                # 节点输入 = LangGraph 传进来的 state（整份，不是增量）：
+                # 这是"这个节点看到了什么"的唯一真实来源，LangSmith 的节点卡片
+                # 与 Playground 都依赖它。
+                span.set_inputs(state)
                 try:
                     result = fn(state, config) if accepts_config else fn(state)
                 except BaseException as exc:
                     terminal = _mark_span(span, exc)
                     raise
                 span.set_attribute("node.output_keys", _output_keys(result))
+                # 节点输出 = 返回的 update（增量），不是合并后的 state
+                span.set_outputs(result)
                 return result
         finally:
             reset_ctx(token)
@@ -111,12 +117,14 @@ async def _run_async(name, fn, state, config, accepts_config):
     terminal: str | None = None
     try:
         with core.span(name, "node", {"node.name": name}) as span:
+            span.set_inputs(state)
             try:
                 result = await (fn(state, config) if accepts_config else fn(state))
             except BaseException as exc:
                 terminal = _mark_span(span, exc)
                 raise
             span.set_attribute("node.output_keys", _output_keys(result))
+            span.set_outputs(result)
             return result
     finally:
         reset_ctx(token)

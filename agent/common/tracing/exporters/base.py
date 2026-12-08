@@ -51,6 +51,8 @@ class BaseExporter:
             "forced": trace.forced,
             "dropped_spans": trace.dropped_spans,
             "attributes": trace.attributes(),
+            "inputs": trace.inputs,
+            "outputs": trace.outputs,
             "spans": [BaseExporter._span_dict(span) for span in trace.spans],
         }
 

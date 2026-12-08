@@ -265,6 +265,11 @@ def music_generation(
             "music.work_dir": str(work_dir),
         },
     ) as trace_span:
+        # 外部接口的入参/出参是排障最需要看的东西（歌词、风格、任务号、产物路径），
+        # 单独落到 IO 上，避免只看到耗时看不到"发过去的是什么"。
+        trace_span.set_inputs(
+            {"prompt": style, "lyrics": lyrics, "duration": duration}
+        )
         result = get_provider().generate(
             prompt=style, lyrics=lyrics, duration=duration, work_dir=work_dir
         )
@@ -274,6 +279,7 @@ def music_generation(
                 "music.status": result.get("status", ""),
             }
         )
+        trace_span.set_outputs(result)
     return {
         "music_result": {
             **result,

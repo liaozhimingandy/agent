@@ -26,7 +26,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from .logger import logger
 from .tracing import KIND_LLM, get_core, span
-from .tracing.sanitize import io_payload
+from .tracing.sanitize import io_payload, text_or_summary
 
 _CODE_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _DECODER = json.JSONDecoder()
@@ -109,6 +109,25 @@ def _is_transient(exc: BaseException) -> bool:
     # OpenAI SDK 的 APIConnectionError/APITimeoutError 等通常带上述名字；
     # 其余未知异常保守地不重试，避免把认证/参数错误放大成多次请求。
     return False
+
+
+def _messages_payload(
+    system: str, user: str, capture: bool, max_text: int
+) -> list[dict[str, Any]]:
+    """按 LangSmith / OpenAI 兼容的消息格式组装 LLM 输入。
+
+    content 必须是**字符串**：一旦变成 dict，UI 的对话渲染与 Playground 就失效，
+    所以关闭捕获时用 ``text_or_summary`` 的占位摘要而不是结构化摘要。
+    """
+    payload: list[dict[str, Any]] = []
+    if system:
+        payload.append(
+            {"role": "system", "content": text_or_summary(system, capture=capture, max_text=max_text)}
+        )
+    payload.append(
+        {"role": "user", "content": text_or_summary(user, capture=capture, max_text=max_text)}
+    )
+    return payload
 
 
 def _usage_attrs(response: Any) -> dict[str, Any]:
@@ -211,17 +230,24 @@ class LLMInvoker:
         settings = get_core().settings
         capture = settings.TRACE_CAPTURE_IO
         max_text = settings.TRACE_MAX_TEXT
+        temperature_value = (
+            self.default_temperature if temperature is None else float(temperature)
+        )
 
         with span(
             "llm.invoke",
             kind=KIND_LLM,
             **{
                 "llm.model": self.model,
-                "llm.temperature": self.default_temperature if temperature is None else float(temperature),
+                "llm.temperature": temperature_value,
                 "llm.prompt.system": io_payload(system, capture=capture, max_text=max_text),
                 "llm.prompt.user": io_payload(user, capture=capture, max_text=max_text),
             },
         ) as trace_span:
+            # 输入/输出按 LangSmith 官方消息格式落（inputs.messages / outputs.messages），
+            # 这样 UI 能按对话渲染、能直接送 Playground 复跑；token 用量等指标仍走属性，
+            # 由适配器翻译成 usage_metadata（属性与 IO 分离见 contract.py 的说明）。
+            trace_span.set_inputs({"messages": _messages_payload(system, user, capture, max_text)})
             last_exc: Exception | None = None
             for attempt in range(self.retries + 1):
                 try:
@@ -234,6 +260,18 @@ class LLMInvoker:
                     trace_span.set_attribute(
                         "llm.response",
                         io_payload(content, capture=capture, max_text=max_text),
+                    )
+                    trace_span.set_outputs(
+                        {
+                            "messages": [
+                                {
+                                    "role": "assistant",
+                                    "content": text_or_summary(
+                                        content, capture=capture, max_text=max_text
+                                    ),
+                                }
+                            ]
+                        }
                     )
                     return content
                 except Exception as exc:
