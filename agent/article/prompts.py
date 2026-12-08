@@ -32,12 +32,16 @@ _CACHE: dict[tuple[str, str], str] = {}
 
 
 def get_prompt(func: str, role: str = "user") -> str:
-    """读取某功能的提示词原文；role 仅接受 system/user，其余按 user。
+    """读取某功能的提示词原文。
+
+    role 默认 system/user，也支持任意分节文件名（如 multi_platform/official.md），
+    便于把一次长输出拆成多次短调用——推理模型会把 max_tokens 消耗在
+    reasoning_content 上，单次要求 7 个平台的长 JSON 会直接返回空内容。
 
     文件缺失抛 FileNotFoundError（带完整路径），避免静默空串在 LLM 阶段
     才报"提示词为空"这种难定位的错误。
     """
-    role = role if role in VALID_ROLES else "user"
+    role = role or "user"
     key = (func, role)
     if key not in _CACHE:
         path = PROMPT_DIR / func / f"{role}.md"
@@ -72,13 +76,15 @@ def render(func: str, state: dict, role: str = "user") -> str:
 
 
 def reload_prompt(func: str | None = None, role: str | None = None) -> None:
-    """清缓存重新读盘：都传只清一项，都不传全清。"""
+    """清缓存重新读盘：都不传全清，只传 func 清该功能全部分节，都传清一项。"""
     if func is None:
         _CACHE.clear()
         return
-    roles = (role,) if role in VALID_ROLES else VALID_ROLES
-    for r in roles:
-        _CACHE.pop((func, r), None)
+    if role is None:
+        for key in [k for k in _CACHE if k[0] == func]:
+            _CACHE.pop(key, None)
+        return
+    _CACHE.pop((func, role), None)
 
 
 def list_prompts() -> dict[str, list[str]]:

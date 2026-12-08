@@ -40,6 +40,7 @@ _invoker = LLMInvoker(
     retries=LLM_RETRIES,
     http_client=_http_client,
     read_timeout=_settings.LLM_READ_TIMEOUT,
+    max_tokens=_settings.LLM_MAX_TOKENS,
     hint="请在 agent 工程的 .env 中设置",
 )
 

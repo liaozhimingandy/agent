@@ -131,6 +131,9 @@ class BaseGraphSettings(BaseSettings):
     LLM_CA_CERT: str = DEFAULT_CA_CERT
     # 读超时（秒）：有限值，避免 LLM 服务端挂起时永久阻塞工作线程。
     LLM_READ_TIMEOUT: float = Field(default=300.0, gt=0)
+    # 单次输出上限。网关默认值只有 ~1k token，多平台版本（7 个平台、6000+ 字）
+    # 会被静默截断成非法 JSON；网关硬上限是 16384，超出直接 400，所以卡死这个值。
+    LLM_MAX_TOKENS: int = Field(default=16384, gt=0, le=16384)
 
     # ---- Checkpointer（Aegra Server 会注入自己的实现）----
     AP_DATABASE_URL: str = ""

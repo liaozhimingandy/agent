@@ -17,11 +17,13 @@
 LLM 调用统一走 config.invoke（公共 LLMInvoker 负责重试与 JSON 解析），生成稿件的行为与重构前完全一致。
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 from langgraph.types import interrupt  # HITL 审核断点（节点函数内直接调用）
 
 from .logger import logger
 from . import prompts
-from .config import invoke, parse_json_object
+from .config import invoke, invoke_json
 from .state import REVIEW_MODIFY, REVIEW_PASS, REVIEW_REJECT, ArticleState
 
 _PROMPT_FUNCS = {
@@ -111,10 +113,59 @@ def generate_draft(state: ArticleState) -> ArticleState:
     return {"draft": _call(_PROMPT_FUNCS["draft"], state)}
 
 
+# 多平台字段：每个字段单独一次调用，并发执行。
+# 为什么拆开：网关的 aim-1 是推理模型，reasoning_content 也计入 max_tokens。
+# 一次要求 7 个平台（6000+ 字）时，16384 的额度会被推理吃光，content 直接为空
+# （实测 finish_reason=length、reasoning_tokens=16383）。拆成 7 次短调用后，
+# 单次输出只有 300-2000 字，额度够用，且并发后总耗时反而更短。
+_PLATFORM_FIELDS = (
+    "official", "baijia", "toutiao", "xiaohongshu", "script", "title_list", "cover_prompt",
+)
+# 并发上限：网关对同 key 并发有限流，4 路兼顾速度与稳定性
+_PLATFORM_WORKERS = 4
+
+
+def _generate_one_platform(field: str, system: str, base: str) -> tuple[str, object]:
+    """生成单个平台版本；只接受含该字段的 JSON 对象。"""
+    section = prompts.get_prompt("multi_platform", field)
+    data = invoke_json(system, f"{base}\n\n{section}", stage=f"multi_platform/{field}")
+    if field not in data:
+        raise ValueError(f"返回 JSON 缺少字段 {field}：{list(data)[:5]}")
+    return field, data[field]
+
+
 def generate_multi_platform(state: ArticleState) -> ArticleState:
-    """节点4：基于母稿衍生多平台版本"""
-    # parse_json_object 统一兼容 ```json 包裹与首个 JSON 对象截取
-    multi = parse_json_object(_call(_PROMPT_FUNCS["multi_platform"], state), stage="multi_platform")
+    """节点4：基于母稿衍生多平台版本（每平台一次调用，并发）。"""
+    system = prompts.get_prompt("multi_platform", "system")
+    base = prompts.render("multi_platform", state)
+
+    results: dict[str, object] = {}
+    errors: dict[str, Exception] = {}
+    with ThreadPoolExecutor(max_workers=_PLATFORM_WORKERS) as pool:
+        futures = {
+            pool.submit(_generate_one_platform, field, system, base): field
+            for field in _PLATFORM_FIELDS
+        }
+        for future in as_completed(futures):
+            field = futures[future]
+            try:
+                key, value = future.result()
+                results[key] = value
+            except Exception as exc:  # 单平台失败不拖垮整条流水线
+                errors[field] = exc
+                logger.warning(f"[multi_platform] {field} 生成失败：{type(exc).__name__}: {exc}")
+
+    if len(errors) == len(_PLATFORM_FIELDS):
+        first = next(iter(errors.values()))
+        raise RuntimeError(f"多平台版本全部生成失败：{type(first).__name__}: {first}")
+    if errors:
+        logger.warning(f"[multi_platform] 部分字段缺失：{sorted(errors)}，其余照常输出")
+
+    # 固定顺序输出，缺失字段补空值，下游无需判空
+    multi = {
+        field: results.get(field, [] if field == "title_list" else "")
+        for field in _PLATFORM_FIELDS
+    }
     return {"multi_platform": multi}
 
 

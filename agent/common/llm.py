@@ -122,12 +122,14 @@ class LLMInvoker:
         http_client: httpx2.Client | None = None,
         temperature: float = 0.7,
         read_timeout: float = 300.0,
+        max_tokens: int = 16384,
         hint: str = "请在 .env 或环境变量中设置后重试",
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
         self.retries = max(0, int(retries))
+        self.max_tokens = max(1, int(max_tokens))
         self.http_client = (
             http_client
             if http_client is not None
@@ -162,6 +164,9 @@ class LLMInvoker:
             model=self.model,
             http_client=self.http_client,
             temperature=temperature,
+            # 必须显式给：网关默认输出上限约 1k token，长输出（多平台版本）会被
+            # 静默截断，下游 JSON 解析直接失败。
+            max_tokens=self.max_tokens,
         )
 
     def invoke(self, system: str, user: str, temperature: float | None = None) -> str:
