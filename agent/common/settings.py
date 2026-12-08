@@ -125,6 +125,17 @@ class BaseGraphSettings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "aim-1"
     LLM_RETRIES: int = Field(default=2, ge=0, le=10)
+    # 重试总时限（秒）：单次 invoke 从开始重试到放弃的硬上限，避免一个坏请求
+    # 把工作线程占满十几分钟（读超时 300s × 3 次 = 900s 是不可接受的）。
+    LLM_RETRY_DEADLINE: float = Field(default=180.0, gt=0)
+    # 退避参数：full jitter，实际等待 = uniform(0, min(MAX, BASE * 2**attempt))。
+    LLM_RETRY_BASE_DELAY: float = Field(default=1.0, ge=0)
+    LLM_RETRY_MAX_DELAY: float = Field(default=20.0, ge=0)
+    # 推理模型把 max_tokens 吃光时，自动关思考重试一次（enable_thinking=false）。
+    # 网关不认这个字段（400 invalid request）时置 false。
+    LLM_THINKING_FALLBACK: bool = True
+    # JSON 解析失败时把错误回灌给模型修复一次（OutputFixingParser 式）。
+    LLM_JSON_REPAIR: bool = True
     # TLS 校验：默认开启。默认 CA 为图包根目录下的 root.crt（企业自签网关），
     # 设 LLM_TLS_VERIFY=false 可显式关闭，设 LLM_CA_CERT= 可改用系统 CA。
     LLM_TLS_VERIFY: bool = True

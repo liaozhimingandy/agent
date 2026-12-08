@@ -33,6 +33,11 @@ _invoker = LLMInvoker(
     http_client=unsafe_http_client,
     read_timeout=_settings.LLM_READ_TIMEOUT,
     max_tokens=_settings.LLM_MAX_TOKENS,
+    retry_deadline=_settings.LLM_RETRY_DEADLINE,
+    retry_base_delay=_settings.LLM_RETRY_BASE_DELAY,
+    retry_max_delay=_settings.LLM_RETRY_MAX_DELAY,
+    thinking_fallback=_settings.LLM_THINKING_FALLBACK,
+    json_repair=_settings.LLM_JSON_REPAIR,
     hint="请在 agent 工程的 .env 或环境变量中设置后重试",
 )
 
