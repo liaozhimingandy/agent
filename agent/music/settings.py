@@ -32,9 +32,6 @@ class GraphSettings(BaseGraphSettings):
         extra="ignore",
     )
 
-    # ---- LLM（覆盖公共默认值；TLS/CA 沿用公共层）----
-    LLM_MODEL: str = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-
     # ---- 音乐生成（ACE-Step / ModelScope） ----
     MUSIC_API_BASE_URL: str = "https://api-inference.modelscope.cn"
     MUSIC_API_TOKEN: str = ""

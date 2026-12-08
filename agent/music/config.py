@@ -27,7 +27,7 @@ MUSIC_MODEL = _settings.MUSIC_MODEL
 # TLS 默认强校验（公共层统一解析 CA）；兼容原后端 .env 里以 backend 为基准的证书路径。
 _verify: bool | str = resolve_tls_verify(
     _settings,
-    extra_dirs=(ROOT_DIR.parent / "music" / "ace-step-studio" / "backend",),
+    extra_dirs=(ROOT_DIR.parent / "music"),
 )
 _http_client = make_http_client(
     verify=_verify, read_timeout=_settings.LLM_READ_TIMEOUT
@@ -40,7 +40,7 @@ _invoker = LLMInvoker(
     retries=LLM_RETRIES,
     http_client=_http_client,
     read_timeout=_settings.LLM_READ_TIMEOUT,
-    hint="请在 agent 工程的 .env 或同级 music/ace-step-studio/backend/.env 中设置",
+    hint="请在 agent 工程的 .env 中设置",
 )
 
 get_llm = _invoker.get_llm
