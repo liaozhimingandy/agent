@@ -148,7 +148,7 @@ POST /threads/{thread_id}/runs/wait
 ```
 
 - ✅ 返回即结果，无需轮询
-- ⚠️ 长任务会占着连接。article 完整跑一次约 3–8 分钟，music 到歌词断点约 5 分钟
+- ⚠️ 长任务会占着连接。article 完整跑一次约 5–7 分钟，music 到歌词断点约 5 分钟
 - ⚠️ **中途断开连接，服务端会取消这次 run**（`on_disconnect` 默认 `cancel`）。
   用 curl 调试时别 Ctrl+C，超时时间给足
 
@@ -725,7 +725,7 @@ POST /threads/{thread_id}/runs/{run_id}/cancel?action=interrupt
 | --- | --- | --- |
 | `400 Cannot resume` | 上一次 run 还在跑，或已结束 | 先 `GET /state` 看 `interrupts` 是否非空 |
 | run 一直 `running` 不动 | 客户端断开后 run 被取消，但状态未及时刷新；或 LLM 调用卡住 | `cancel` 一次让状态落定；检查 `LLM_READ_TIMEOUT` |
-| `wait` 卡住最后超时 | article 全流程 3–8 分钟，中间层默认 60s 超时 | 改异步轮询或流式；Nginx 调 `proxy_read_timeout` |
+| `wait` 卡住最后超时 | article 全流程 5–7 分钟，中间层默认 60s 超时 | 改异步轮询或流式；Nginx 调 `proxy_read_timeout` |
 | music 返回 `audio_path` 但拿不到文件 | 容器内路径，无下载接口 | 见 5.4 的说明 |
 | `curl: (60) SSL certificate problem` | 企业自签证书 | 加 `--cacert agent/root.crt` |
 
