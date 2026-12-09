@@ -31,6 +31,7 @@ from .logger import logger
 from .provider import _safe_song_id, get_provider
 from .settings import get_graph_settings
 from .state import REVIEW_PASS, REVIEW_REJECT, MusicState
+from .title import canonical_title, check_title, normalize_title
 
 SECTION_LABELS: dict[str, str] = {
     "intro": "前奏",
@@ -98,8 +99,18 @@ def planning(state: MusicState) -> MusicState:
         raise ValueError("模型返回的阶段标识不正确（期望 PLANNING）")
     if not result.get("creation_spec"):
         raise ValueError("模型没有返回歌曲策划内容")
-    logger.info("[planning] 歌曲策划完成")
-    return {"planning": result}
+    # 权威标题只在这里确定一次：用户显式给了就用用户的，否则用策划阶段推断的。
+    # 之后所有节点只读 state.title，不再由模型重新决定标题。
+    canonical = canonical_title({"title": state.get("title"), "planning": result})
+    if not canonical:
+        raise ValueError("歌曲策划缺少标题")
+    title_field = ((result.get("creation_spec") or {}).get("basic") or {}).get("title")
+    if isinstance(title_field, dict):
+        title_field["value"] = canonical
+        if normalize_title(state.get("title")):
+            title_field["source"] = "user"
+    logger.info(f"[planning] 歌曲策划完成，权威标题：{canonical}")
+    return {"planning": result, "title": canonical}
 
 
 def lyrics(state: MusicState) -> MusicState:
@@ -120,6 +131,9 @@ def lyrics(state: MusicState) -> MusicState:
     song = result.get("song")
     if not isinstance(song, dict) or not song.get("lyrics"):
         raise ValueError("模型返回的歌词为空")
+    expected = canonical_title(state)
+    check_title(expected, song.get("title"), node="lyrics")
+    song["title"] = expected
     logger.info("[lyrics] 歌词创作完成")
     return {"lyrics": result}
 
@@ -151,8 +165,9 @@ def polish(state: MusicState) -> MusicState:
     polished = result.get("song")
     if not isinstance(polished, dict) or not polished.get("lyrics"):
         raise ValueError("润色后的歌词为空")
-    if not polished.get("title"):
-        raise ValueError("润色后的歌曲标题为空")
+    expected = canonical_title(state)
+    check_title(expected, polished.get("title"), node="polish")
+    polished["title"] = expected
     logger.info("[polish] 歌词润色与旋律设计完成")
     return {"polished": result}
 
@@ -195,6 +210,7 @@ def music_prompt(state: MusicState) -> MusicState:
     song = polished.get("song") or {}
     if not song.get("lyrics"):
         raise ValueError("最终歌词为空，无法生成音乐方案")
+    canonical = canonical_title(state)
 
     model_name = settings.MUSIC_MODEL
     system, user = prompts.get_stage_prompt(
@@ -203,19 +219,21 @@ def music_prompt(state: MusicState) -> MusicState:
         original_request=_original_request(plan),
         music_spec=_dumps(spec.get("music", {})),
         lyrics_direction=_dumps(spec.get("lyrics_direction", {})),
-        title=song["title"],
+        title=canonical,
         final_lyrics=_dumps(song["lyrics"]),
         vocal_melody_design=_dumps(song.get("vocal_melody_design", {})),
     )
     result = invoke_json(
         system, user, stage="music_prompt", temperature=0.7,
-        target_model=model_name, title=song["title"],
+        target_model=model_name, title=canonical,
         original_request=_original_request(plan),
     )
     if result.get("target_model") != model_name:
         raise ValueError("目标模型不匹配")
-    if (result.get("song") or {}).get("title") != song["title"]:
-        raise ValueError("模型意外修改了歌曲标题")
+    result_song = result.get("song")
+    check_title(canonical, (result_song or {}).get("title"), node="music_prompt")
+    if isinstance(result_song, dict):
+        result_song["title"] = canonical
     logger.info("[music_prompt] 音乐制作方案完成")
     return {"music_plan": result}
 
@@ -248,7 +266,8 @@ def music_generation(
 ) -> MusicState:
     """阶段5：按制作方案调用音乐接口并下载音频。"""
     plan = state.get("music_plan") or {}
-    title = plan["song"]["title"]
+    # 最终产物也只引用权威标题；兼容历史 checkpoint 里未回填 state.title 的场景
+    title = canonical_title(state) or str(plan["song"]["title"])
     style = plan["music_prompts"]["style"]
     duration = int(plan["ace_music_settings"]["duration_seconds"])
     lyrics = "[Instrumental]" if state.get("instrumental") else flatten_lyrics(plan["song"]["lyrics"])
