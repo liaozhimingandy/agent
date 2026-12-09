@@ -79,7 +79,7 @@ PORT=2126 uv run python serve_local.py    # 端口被占用时换端口
 
 音乐图只声明自身所需的环境变量。未配置 `.env` 时会回退读取同级目录
 `../music/ace-step-studio/backend/.env` 复用原后端密钥；TLS/CA 配置与文章图一致，
-相对证书路径也会在原后端目录查找以兼容旧配置。音频产物默认写到本工程 `data/music/outputs/<thread_id>/music/`（按线程隔离，互不覆盖）。
+相对证书路径也会在原后端目录查找以兼容旧配置。音频产物默认写到本工程 `data/music/outputs/<thread_id>/<run_id>/music/`（按线程 + 执行两级隔离，同一 thread 多次 run 互不覆盖）。
 
 零网络调试（合成 8 秒 WAV，不调用 LLM 与 ACE-Step）：
 

@@ -15,8 +15,10 @@
     - 下载走 .part 临时文件 + 原子 rename，校验最小体积；
     - 日志里的 URL 去掉 query（预签名 token 不进日志）。
 
-音频产物写在 settings.output_dir/<thread_id>/music/ 下（无 thread_id 时退回
-song_id，两者都没有才用 unknown），容器内即 /app/data/music/outputs/<thread_id>/music/。
+音频产物写在 settings.output_dir/<thread_id>/<run_id>/music/ 下（无 thread_id
+时退回 song_id，无 run_id 时用一次性随机键），容器内即
+/app/data/music/outputs/<thread_id>/<run_id>/music/。run_id 由 Aegra 每次执行
+注入，保证同一 thread 多次 run 互不冲突。
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ _MIN_AUDIO_BYTES = 1024  # 小于此值视为错误页/空响应
 
 
 def _safe_song_id(song_id: str | None) -> str:
-    """把目录键（thread_id / song_id）净化成安全的目录名（白名单 + 长度限制）。"""
+    """把目录键（thread_id / run_id / song_id）净化为安全目录名（白名单 + 长度限制）。"""
     cleaned = _SAFE_ID.sub("-", (song_id or "").strip())[:64].strip("-")
     return cleaned or "unknown"
 
@@ -143,7 +145,10 @@ class MusicProvider:
         task = _load_task(task_path) if task_path.is_file() else None
         if task is not None:
             if task.get("fingerprint") != fingerprint:
-                raise RuntimeError("当前任务目录已存在其他参数的生成记录，请使用新的 thread_id")
+                raise RuntimeError(
+                    "当前 run 目录已存在其他参数的生成记录（run_id 相同但参数发生变化），"
+                    "请使用新的 run_id 重新执行"
+                )
             if task.get("status") == "completed":
                 audio_path = Path(task.get("audio_path") or "")
                 if audio_path.is_file() and audio_path.stat().st_size >= _MIN_AUDIO_BYTES:
@@ -244,7 +249,7 @@ class MusicProvider:
                 _save_task(task_path, task)
                 raise RuntimeError(f"音乐生成失败：{polled}")
             if time.monotonic() - started >= self.timeout:
-                # 不改状态，下次可用同一 thread_id 继续轮询
+                # 不改状态，下次可用同一 run_id 目录继续轮询
                 raise TimeoutError(f"等待音乐生成超时（任务 {task_id}）")
             if status != last_status:
                 logger.info(f"[music] 任务状态：{status}")

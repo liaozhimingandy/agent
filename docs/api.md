@@ -448,16 +448,20 @@ music_generation 阶段5：提交生成任务 → 轮询 → 下载音频
 | `model` | 使用的模型名 |
 | `status` | `completed` |
 | `audio_url` | 远端音频 URL（可能带签名，会过期） |
-| `audio_path` | **容器内**文件路径，如 `/app/data/music/outputs/<thread_id>/music/final_song.wav` |
-| `output_key` | 产物目录名，等于本次运行的 `thread_id` |
+| `audio_path` | **容器内**文件路径，如 `/app/data/music/outputs/<thread_id>/<run_id>/music/final_song.wav` |
+| `output_key` | 本次运行的目录键，等于 `run_key`（兼容旧字段名） |
+| `thread_key` | 会话目录键，等于 `thread_id` |
+| `run_key` | 执行目录键，等于本次 `run_id`（Aegra 注入；本地无 run_id 时为随机 12 位） |
 | `output_dir` | 产物目录（容器内绝对路径） |
 | `duration` | 时长（秒） |
 | `title` | 歌曲标题 |
 | `prompt` | 实际使用的英文 style 提示词 |
 
 > ⚠️ **音频取不到是当前最大的使用障碍**：`audio_path` 是容器内路径，API 没有下载接口。
-> 文件实际落在宿主机 `${MUSIC_DATA_DIR:-./data}/music/outputs/<thread_id>/music/`。
-> 目录按 `thread_id` 隔离，同一个线程重复跑会覆盖自己，不同请求之间互不影响。
+> 文件实际落在宿主机 `${MUSIC_DATA_DIR:-./data}/music/outputs/<thread_id>/<run_id>/music/`。
+> 目录按 `thread_id` + `run_id` 两级隔离：同一线程多次 run 互不覆盖，即使两次
+> 参数不同也不会撞 `music_task.json` 的指纹检查；同一 run 重入仍复用同一目录，
+> 断点续跑能力保留。
 > 要么由运维从宿主机取，要么给服务加一个静态文件路由（如 `/files/{path}`），
 > 要么直接用 `audio_url`（远端地址，但会过期）。需要的话可以补一个下载接口。
 
@@ -905,7 +909,8 @@ await fetch(`${BASE}/threads/${thread.thread_id}/runs/wait`, {
   `POST /threads/prune` 定期清，或给 thread 配 `ttl`。
 - 若 Postgres 前面是 pgbouncer（6432 端口），必须是 **session 池模式**，
   `transaction` 模式会报 `prepared statement already exists`。
-- 音频落在 `data/music/outputs/<thread_id>/music/`（每个线程一个目录），注意磁盘增长。
+- 音频落在 `data/music/outputs/<thread_id>/<run_id>/music/`（每次 run 一个目录），
+  注意磁盘增长；清理时可按 `thread_id` 整目录删除。
 
 ### 安全
 

@@ -189,7 +189,7 @@ class MusicWorkflowTitleTests(unittest.TestCase):
                  patch.object(music_nodes, "get_provider",
                               return_value=_FakeProvider()), \
                  patch.object(music_nodes, "_resolve_work_dir",
-                              return_value=(thread_id, Path(tmp))):
+                              return_value=(thread_id, "run-1", Path(tmp))):
                 return _build_graph().invoke(
                     _initial_state(),
                     config={"configurable": {"thread_id": thread_id}},
@@ -225,7 +225,7 @@ class MusicWorkflowTitleTests(unittest.TestCase):
                  patch.object(music_nodes, "get_provider",
                               return_value=_FakeProvider()), \
                  patch.object(music_nodes, "_resolve_work_dir",
-                              return_value=("thread-c", Path(tmp))):
+                              return_value=("thread-c", "run-c", Path(tmp))):
                 result = _build_graph().invoke(
                     state, config={"configurable": {"thread_id": "thread-c"}}
                 )

@@ -17,6 +17,7 @@ builder.py / edges.py。
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -240,25 +241,38 @@ def music_prompt(state: MusicState) -> MusicState:
 
 def _resolve_work_dir(
     state: MusicState, config: Optional[RunnableConfig]
-) -> tuple[str, Path]:
-    """解析本次音频产物目录，返回 (目录键, 完整路径)。
+) -> tuple[str, str, Path]:
+    """解析本次音频产物目录，返回 (thread_key, run_key, 完整路径)。
 
-    优先级：LangGraph 注入的 thread_id > 调用方传入的 song_id > unknown。
-    thread_id 由平台按请求生成（UUID），天然隔离，避免 song_id 缺省时全部
-    写进 unknown/ 互相覆盖。
+    两级隔离：
+        thread_id  会话维度，便于按 thread 归档/清理；
+        run_id     执行维度（Aegra 每次 run 注入，唯一），保证同一 thread
+                   多次 run 即使参数不同也不会撞 music_task.json 的指纹检查。
 
-    路径形态：<output_dir>/<目录键>/music，容器内即
-    /app/data/music/outputs/<thread_id>/music。
+    路径形态：<output_dir>/<thread_id>/<run_id>/music，容器内即
+    /app/data/music/outputs/<thread_id>/<run_id>/music。
+
+    降级：本地 CLI / worker 的 config 只有 thread_id，没有 run_id，此时生成
+    一次性 12 位标识，保证每次执行仍然隔离；实际使用的键可从
+    music_result.run_key 拿到。
     """
     configurable = (config or {}).get("configurable") if isinstance(config, dict) else None
     thread_id = str((configurable or {}).get("thread_id") or "").strip()
-    key = _safe_song_id(thread_id or state.get("song_id"))
-    if key == "unknown":
+    run_id = str((configurable or {}).get("run_id") or "").strip()
+    thread_key = _safe_song_id(thread_id or state.get("song_id"))
+    if thread_key == "unknown":
         logger.warning(
-            "[music_generation] 既无 thread_id 也无 song_id，产物写入 unknown/ 目录，"
-            "多次运行会互相覆盖"
+            "[music_generation] 既无 thread_id 也无 song_id，产物写入 unknown/ 目录"
         )
-    return key, get_graph_settings().output_dir / key / "music"
+    if run_id:
+        run_key = _safe_song_id(run_id)
+    else:
+        run_key = uuid.uuid4().hex[:12]
+        logger.warning(
+            "[music_generation] config 未提供 run_id，本次产物使用随机 run_key="
+            f"{run_key}（本地 CLI / worker 路径属正常；Aegra 路径会注入 run_id）"
+        )
+    return thread_key, run_key, get_graph_settings().output_dir / thread_key / run_key / "music"
 
 
 def music_generation(
@@ -271,8 +285,11 @@ def music_generation(
     style = plan["music_prompts"]["style"]
     duration = int(plan["ace_music_settings"]["duration_seconds"])
     lyrics = "[Instrumental]" if state.get("instrumental") else flatten_lyrics(plan["song"]["lyrics"])
-    output_key, work_dir = _resolve_work_dir(state, config)
-    logger.info(f"[music_generation] 生成歌曲《{title}》（{duration} 秒）-> {work_dir}")
+    thread_key, run_key, work_dir = _resolve_work_dir(state, config)
+    logger.info(
+        f"[music_generation] 生成歌曲《{title}》（{duration} 秒）-> {work_dir} "
+        f"(thread={thread_key}, run={run_key})"
+    )
     # 外部接口是整条链路最慢、最容易失败的一步，单独一个 span 便于在 trace 里
     # 一眼看出"是模型慢还是音乐生成慢"。未启用追踪时是零开销的空实现。
     with span(
@@ -282,6 +299,8 @@ def music_generation(
             "music.model": get_graph_settings().MUSIC_MODEL,
             "music.duration": duration,
             "music.work_dir": str(work_dir),
+            "music.thread_key": thread_key,
+            "music.run_key": run_key,
         },
     ) as trace_span:
         # 外部接口的入参/出参是排障最需要看的东西（歌词、风格、任务号、产物路径），
@@ -305,7 +324,9 @@ def music_generation(
             "title": title,
             "prompt": style,
             "duration": duration,
-            "output_key": output_key,
+            "output_key": run_key,
+            "thread_key": thread_key,
+            "run_key": run_key,
             "output_dir": str(work_dir),
         }
     }

@@ -46,8 +46,10 @@ class GraphSettings(BaseGraphSettings):
     def output_dir(self) -> Path:
         """音频产物根目录；相对路径以 agent 工程根目录为基准。
 
-        实际产物落在 output_dir/<thread_id>/music/ 下（见 nodes._resolve_work_dir），
-        容器内即 /app/data/music/outputs/<thread_id>/music/。
+        实际产物落在 output_dir/<thread_id>/<run_id>/music/ 下（见
+        nodes._resolve_work_dir），容器内即
+        /app/data/music/outputs/<thread_id>/<run_id>/music/；run_id 隔离同一
+        thread 的多次执行，避免参数不同时撞 music_task.json 指纹检查。
         """
         path = Path(self.MUSIC_OUTPUT_DIR)
         return path if path.is_absolute() else ROOT_DIR / path
